@@ -1,5 +1,5 @@
 [package]
-name = "rustscan"
+name = "thunderscan"
 version = "0.1.0"
 edition = "2024"
 
@@ -9,6 +9,8 @@ egui_extras = { version = "0.37.0", default-features = false }
 sha2 = "0.10"
 rayon = "1"
 walkdir = "2"
+notify = "8"
+sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 
 [profile.release]
 opt-level = 3
@@ -16,3 +18,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[target."cfg(windows)".dependencies]
+tray-icon = "0.26.1"
+windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
