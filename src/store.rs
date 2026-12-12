@@ -88,7 +88,7 @@ pub fn save_history(dir: &Path, h: &[HistoryEntry]) {
     }
 }
 
-/// Pull every SHA-256 (a run of exactly 64 hex digits) out of some text.
+/// Pull the SHA-256 (the first run of exactly 64 hex digits) from every line of some text.
 /// Works for one-hash-per-line lists and for CSV files with several hash columns
 /// (MD5, SHA-1 and SHA3 values have other lengths and are ignored).
 pub fn parse_hashes(text: &str) -> HashSet<String> {
@@ -103,7 +103,9 @@ pub fn parse_hashes(text: &str) -> HashSet<String> {
                 run.push(ch);
             } else {
                 if run.len() == 64 {
+                    // the SHA-256 column comes before any other 64-digit value (e.g. a file name)
                     out.insert(run.to_ascii_lowercase());
+                    break;
                 }
                 run.clear();
             }
