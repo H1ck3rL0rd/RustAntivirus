@@ -46,6 +46,7 @@ struct ScanState {
     finished: bool,
     stopped: bool,
     final_secs: u64,
+    skipped: u64,
 }
 
 impl ScanState {
@@ -86,6 +87,7 @@ struct App {
     update_msg: String,
     last_auto: Option<Instant>,
     notice: String,
+    confirm_delete: Option<String>,
     toast: Option<Toast>,
 }
 
@@ -260,6 +262,7 @@ impl App {
             update_msg: String::new(),
             last_auto: None,
             notice: String::new(),
+            confirm_delete: None,
             toast: None,
         }
     }
@@ -299,6 +302,7 @@ impl App {
             finished: false,
             stopped: false,
             final_secs: 0,
+            skipped: 0,
         });
         self.tab = Tab::Scan;
     }
@@ -318,7 +322,8 @@ impl App {
                         s.scanned = scanned;
                     }
                     Msg::Threat(t) => s.threats.push(t),
-                    Msg::Done { scanned, stopped, secs } => {
+                    Msg::Done { scanned, stopped, secs, skipped } => {
+                        s.skipped = skipped;
                         s.scanned = scanned;
                         s.finished = true;
                         s.stopped = stopped;
@@ -732,6 +737,14 @@ impl App {
             stat_card(&mut c[3], p, "Speed", format!("{speed} files/s"), p.text);
         });
 
+        if s.finished && s.skipped > 0 {
+            ui.label(
+                RichText::new(format!("{} files could not be checked (in use, no permission, or larger than 256 MB).", s.skipped))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        }
+
         // threats table
         ui.label(
             RichText::new(if s.finished { "Threats found" } else { "Threats found so far" })
@@ -809,6 +822,8 @@ impl App {
         }
         let mut restore: Option<usize> = None;
         let mut delete: Option<usize> = None;
+        let mut ask_delete: Option<String> = None;
+        let mut cancel_delete = false;
         for (i, it) in self.quarantine.items.iter().enumerate() {
             card(ui, p, 14.0, |ui| {
                 ui.set_width(ui.available_width());
@@ -823,8 +838,15 @@ impl App {
                         ui.label(RichText::new(format!("{}  |  {}  |  {} KB", it.reason, it.time, it.size / 1024)).size(12.0).color(p.muted));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger(ui, p, "Delete").clicked() {
-                            delete = Some(i);
+                        if self.confirm_delete == Some(it.id.clone()) {
+                            if danger(ui, p, "Yes, delete forever").clicked() {
+                                delete = Some(i);
+                            }
+                            if ghost(ui, p, "Cancel").clicked() {
+                                cancel_delete = true;
+                            }
+                        } else if danger(ui, p, "Delete").clicked() {
+                            ask_delete = Some(it.id.clone());
                         }
                         if ghost(ui, p, "Restore").clicked() {
                             restore = Some(i);
@@ -839,7 +861,14 @@ impl App {
                 Err(e) => format!("Restore failed: {e}"),
             };
         }
+        if ask_delete.is_some() {
+            self.confirm_delete = ask_delete;
+        }
+        if cancel_delete {
+            self.confirm_delete = None;
+        }
         if let Some(i) = delete {
+            self.confirm_delete = None;
             self.notice = match self.quarantine.delete(i) {
                 Ok(()) => "File deleted.".to_string(),
                 Err(e) => e,

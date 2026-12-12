@@ -28,6 +28,7 @@ pub struct YaraEngine {
 
 impl YaraEngine {
     /// An engine without rules (YARA layer switched off).
+    #[allow(dead_code)]
     pub fn empty() -> Self {
         Self { rules: None, rule_count: 0, file_count: 0, errors: Vec::new() }
     }

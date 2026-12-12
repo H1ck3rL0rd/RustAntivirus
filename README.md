@@ -13,7 +13,7 @@ Get the installer or the portable zip from the
 
 ## What it does
 
-- **Quick scan**: Downloads, Desktop, temp files and the Startup folder.
+- **Quick scan**: Downloads, Desktop, Documents, temp files, `AppData\Local\Programs` and the Startup folder.
 - **Full scan**: every file on every drive.
 - **Custom scan**: any folder or USB drive you pick.
 - **Detection**
@@ -22,7 +22,8 @@ Get the installer or the portable zip from the
   - *Low*: double extensions such as `invoice.pdf.exe`.
   - *High*: a YARA rule from the `rules/` folder matches (reported as `YARA: <rule name>`).
   - *Medium*: a program (.exe/.dll/...) with very high entropy, typical for packed or encrypted malware.
-- **Quarantine**: flagged files are moved to a private folder, can be restored or deleted.
+- **Quarantine**: flagged files are moved to a private folder and stored scrambled (XOR obfuscation, not strong encryption). They can be restored or deleted (delete asks for confirmation).
+- **Skipped files**: files that are locked, unreadable or larger than 256 MB are counted and shown after a scan.
 - **Updates**: download hash lists (one SHA-256 per line) from a URL, or import a text file.
   The default URL is the abuse.ch MalwareBazaar "recent" export (`mb-api.abuse.ch/v2/...`, CSV). It needs a free Auth-Key from abuse.ch:
   create one at the abuse.ch Authentication Portal and paste it into the Updates tab.

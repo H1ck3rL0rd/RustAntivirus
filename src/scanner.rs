@@ -94,7 +94,7 @@ pub enum Msg {
     Total(u64),
     Progress { current: String, scanned: u64 },
     Threat(Threat),
-    Done { scanned: u64, stopped: bool, secs: u64 },
+    Done { scanned: u64, stopped: bool, secs: u64, skipped: u64 },
 }
 
 fn add_hash_lines(set: &mut HashSet<String>, text: &str) {
@@ -187,6 +187,13 @@ pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<Has
 }
 
 /// Check one file. Returns a threat if something looks wrong.
+/// Files that could not be checked in the current scan (locked, no permission, or too large to hash).
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn note_skipped() {
+    SKIPPED.fetch_add(1, Relaxed);
+}
+
 pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Option<Threat> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
@@ -208,7 +215,10 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Opti
         }
     }
 
-    if meta.len() <= HASH_SIZE_CAP {
+    if meta.len() > HASH_SIZE_CAP {
+        note_skipped();
+    } else {
+        let mut readable = false;
         if let Ok(f) = File::open(path) {
             let check_entropy = PE_EXTS.contains(&ext.as_str()) && meta.len() >= MIN_ENTROPY_SIZE;
             if let Ok(HashInfo { digest, is_mz, is_pe, entropy }) = hash_reader(f, check_entropy) {
@@ -235,7 +245,11 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Opti
                     found = Some((Severity::Medium, format!("High Entropy / Packed (entropy {entropy:.2})")));
                 }
                 sha = Some(digest);
+                readable = true;
             }
+        }
+        if !readable {
+            note_skipped();
         }
     }
 
@@ -271,8 +285,13 @@ pub fn roots_for(kind: &ScanKind) -> Vec<PathBuf> {
             let home = dirs::home_dir();
             v.extend(dirs::download_dir().or_else(|| home.as_ref().map(|h| h.join("Downloads"))));
             v.extend(dirs::desktop_dir().or_else(|| home.as_ref().map(|h| h.join("Desktop"))));
+            v.extend(dirs::document_dir().or_else(|| home.as_ref().map(|h| h.join("Documents"))));
             v.push(std::env::temp_dir());
             if cfg!(windows) {
+                // programs that hide in AppData\Roaming and \Local\Programs
+                if let Some(l) = dirs::data_local_dir() {
+                    v.push(l.join("Programs"));
+                }
                 if let Some(a) = dirs::data_dir() {
                     v.push(a.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Startup"));
                 }
@@ -345,6 +364,7 @@ pub fn spawn(
         send(Msg::Total(files.len() as u64));
 
         // 2. check every file, in parallel on all cores
+        SKIPPED.store(0, Relaxed);
         let scanned = AtomicU64::new(0);
         let last_sent = Mutex::new(Instant::now());
 
@@ -405,6 +425,7 @@ pub fn spawn(
             scanned,
             stopped: ctl.stop.load(Relaxed),
             secs: started.elapsed().saturating_sub(Duration::from_millis(paused_ms.load(Relaxed))).as_secs(),
+            skipped: SKIPPED.load(Relaxed),
         });
     });
 }
