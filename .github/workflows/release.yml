@@ -30,7 +30,7 @@ jobs:
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/vigil-antivirus.exe "dist/Vigil-Antivirus-$v-x64.exe"
-          Compress-Archive -Path target/release/vigil-antivirus.exe, README.md `
+          Compress-Archive -Path target/release/vigil-antivirus.exe, rules, README.md `
             -DestinationPath "dist/vigil-antivirus-$v-portable-windows-x64.zip"
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }

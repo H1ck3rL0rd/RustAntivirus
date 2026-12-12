@@ -4,6 +4,7 @@ mod quarantine;
 mod scanner;
 mod store;
 mod theme;
+mod yara;
 
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, Color32, CursorIcon, FontId, Layout, Margin, Rect, RichText, Sense,
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::{HistoryEntry, Settings};
 use theme::Palette;
+use yara::YaraEngine;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -77,6 +79,7 @@ struct App {
     tab: Tab,
     scan: Option<ScanState>,
     hashes: Arc<HashSet<String>>,
+    yara: Arc<YaraEngine>,
     quarantine: Quarantine,
     history: Vec<HistoryEntry>,
     update_rx: Option<Receiver<Result<usize, String>>>,
@@ -241,6 +244,7 @@ impl App {
         let settings = Settings::load(&data_dir);
         let history = store::load_history(&data_dir);
         let hashes = Arc::new(scanner::load_hashes(&data_dir));
+        let yara = Arc::new(YaraEngine::load(&YaraEngine::default_dirs(&data_dir)));
         let quarantine = Quarantine::load(data_dir.join("quarantine"));
         Self {
             data_dir,
@@ -249,6 +253,7 @@ impl App {
             tab: Tab::Home,
             scan: None,
             hashes,
+            yara,
             quarantine,
             history,
             update_rx: None,
@@ -278,7 +283,7 @@ impl App {
         }
         let ctl = Arc::new(Ctl { pause: Default::default(), stop: Default::default() });
         let (tx, rx) = channel();
-        scanner::spawn(kind.clone(), self.hashes.clone(), ctl.clone(), tx, ctx.clone(), self.quarantine.dir.clone());
+        scanner::spawn(kind.clone(), self.hashes.clone(), self.yara.clone(), ctl.clone(), tx, ctx.clone(), self.quarantine.dir.clone());
         self.scan = Some(ScanState {
             kind_label: kind.label().to_string(),
             ctl,
@@ -339,6 +344,10 @@ impl App {
 
     fn reload_hashes(&mut self) {
         self.hashes = Arc::new(scanner::load_hashes(&self.data_dir));
+    }
+
+    fn reload_yara(&mut self) {
+        self.yara = Arc::new(YaraEngine::load(&YaraEngine::default_dirs(&self.data_dir)));
     }
 
     fn show_toast(&mut self, text: impl Into<String>, error: bool) {
@@ -894,6 +903,24 @@ impl App {
             });
             if !self.update_msg.is_empty() {
                 ui.label(RichText::new(&self.update_msg).color(p.muted));
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, p, 20.0, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("{} YARA rules loaded", self.yara.rule_count)).size(18.0).strong());
+            ui.label(
+                RichText::new("Put .yar / .yara files in the \"rules\" folder next to Vigil (or in your Vigil data folder). A match is reported as High.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            for e in self.yara.errors.iter().take(5) {
+                ui.label(RichText::new(e).size(12.0).color(p.bad_fg));
+            }
+            if ghost(ui, p, "Reload rules").clicked() {
+                self.reload_yara();
+                let msg = format!("{} YARA rules loaded from {} file(s)", self.yara.rule_count, self.yara.file_count);
+                self.show_toast(msg, false);
             }
         });
     }

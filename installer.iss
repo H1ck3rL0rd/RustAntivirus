@@ -21,6 +21,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "target\release\vigil-antivirus.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "rules\*"; DestDir: "{app}\rules"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Vigil Antivirus"; Filename: "{app}\vigil-antivirus.exe"
