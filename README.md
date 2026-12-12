@@ -1,25 +1,52 @@
-# ThunderScan: fast on-demand scanner (Rust + egui)
+# Vigil Antivirus
 
-* **Quick scan**: Temp, Downloads, Desktop, AppData (incl. Startup), ProgramData, Public.
-* **Full scan <drive>** and **Scan folder**.
-* Parallel (all CPU cores). Only programs/scripts are hashed (PE "MZ" files and .exe .dll .scr .bat .ps1 .vbs .js .hta .lnk .jar .msi ...).
-* **Detection**
-  1. SHA-256 signatures: built-in EICAR test file + your own `hashes.txt` (one hash per line, optional name after a comma).
-     Put it next to thunderscan.exe or in `%LOCALAPPDATA%\ThunderScan\hashes.txt`.
-     You can paste hash lists from MalwareBazaar (bazaar.abuse.ch, "recent additions" export).
-  2. Heuristics (report "Suspicious" / "Check", can be false positives): double extension (invoice.pdf.exe),
-     program disguised as picture/document, scripts using encoded/hidden PowerShell or download-and-run,
-     packed (high-entropy) programs in Temp/AppData/ProgramData.
-* **Quarantine**: file is moved to `%LOCALAPPDATA%\ThunderScan\Quarantine` and renamed `.quar`. Restore / Delete from the Quarantine tab.
-  Files inside `C:\Windows` are never touched.
-* Console mode for testing: `thunderscan.exe --scan C:\Some\Folder`
+A small hobby antivirus for Windows (and Linux), written in Rust with a desktop window.
+Light and dark themes, quick / full / custom scans, quarantine, scan history and updatable threat lists.
 
-Not a replacement for Windows Defender: it has no cloud/behaviour detection and only knows the hashes you give it.
+> This is a learning project. It is **not** a replacement for Windows Defender or a commercial antivirus.
+> It has no real-time protection and only catches what is on its hash list plus a few simple tricks.
 
-## Real-time protection and tray (Windows)
-* Closing the window hides ThunderScan to the tray; the tray icon menu has Open / Pause-resume protection / Exit.
-* **Protection** tab: choose watched folders (Downloads by default), auto-quarantine of known malware, "Start with Windows" (`--tray` starts hidden).
-* A new file is scanned only after its size stops changing (browser `.crdownload` / `.part` files are ignored until renamed).
-* **Memory policy:** while a download is being handled there is no limit; when idle the app keeps itself under 100 MB
-  (frees results, trims its working set). It is a soft limit, not a hard cap.
-* Headless test mode: `thunderscan --watch C:\Folder`
+## Download (Windows)
+
+Get the installer or the portable zip from the
+[Releases page](https://github.com/H1ck3rL0rd/RustAntivirus/releases/latest).
+
+## What it does
+
+- **Quick scan**: Downloads, Desktop, temp files and the Startup folder.
+- **Full scan**: every file on every drive.
+- **Custom scan**: any folder or USB drive you pick.
+- **Detection**
+  - *High*: the file's SHA-256 is on the known-malware hash list.
+  - *Medium*: a program disguised as a document or picture (for example an `.exe` renamed to `holiday.pdf`).
+  - *Low*: double extensions such as `invoice.pdf.exe`.
+- **Quarantine**: flagged files are moved to a private folder, can be restored or deleted.
+- **Updates**: download hash lists (one SHA-256 per line) from a URL, or import a text file.
+  The default URL is the abuse.ch MalwareBazaar "recent" export; if it needs a key or changes, set any other URL in the Updates tab.
+- **History**: every scan is logged.
+- Pause, resume and stop a running scan.
+
+Settings, hash lists, history and the quarantine folder live in your user data folder under `Vigil`
+(on Windows: `%APPDATA%\Vigil`).
+
+## Test it safely
+
+The built-in list contains the hash of the harmless **EICAR test file**, the standard way to test antivirus software.
+Create a text file containing the official EICAR string (see eicar.org), put it in Downloads and run a quick scan.
+Your real antivirus may flag it too; that is expected.
+
+## Build from source
+
+Install Rust from https://rustup.rs, then:
+
+```bash
+cargo run --release
+cargo test
+```
+
+On Linux you may need: `sudo apt install libxkbcommon-dev libwayland-dev libgtk-3-dev`.
+
+## Release (maintainers)
+
+Create a release with a tag such as `v0.1.0` on GitHub. The workflow in `.github/workflows/release.yml`
+builds the Windows installer, the portable zip and the standalone exe, and attaches them to the release.
