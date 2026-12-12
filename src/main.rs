@@ -755,7 +755,7 @@ impl App {
             let last = if self.settings.last_update.is_empty() { "never".to_string() } else { self.settings.last_update.clone() };
             ui.label(RichText::new(format!("Last update: {last}")).color(p.muted));
             ui.add_space(6.0);
-            ui.label(RichText::new("Download URL (plain text, one SHA-256 per line)").size(12.0).color(p.muted));
+            ui.label(RichText::new("Download URL ({key} is replaced by your Auth-Key). Text or CSV with SHA-256 hashes.").size(12.0).color(p.muted));
             let changed = ui.add(egui::TextEdit::singleline(&mut self.settings.hash_url).desired_width(f32::INFINITY)).changed();
             if changed {
                 self.settings.save(&self.data_dir);
@@ -778,6 +778,10 @@ impl App {
                     });
                     self.update_rx = Some(rx);
                     self.update_msg = "Downloading...".into();
+                }
+                if ghost(ui, p, "Reset URL").clicked() {
+                    self.settings.hash_url = store::DEFAULT_HASH_URL.to_string();
+                    self.settings.save(&self.data_dir);
                 }
                 if ghost(ui, p, "Import hash file...").clicked() {
                     if let Some(f) = rfd::FileDialog::new().add_filter("Text", &["txt", "csv"]).pick_file() {

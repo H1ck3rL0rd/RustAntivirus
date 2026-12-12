@@ -7,7 +7,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const DEFAULT_HASH_URL: &str = "https://bazaar.abuse.ch/export/txt/sha256/recent/";
+/// `{key}` is replaced by the Auth-Key. abuse.ch retired the old bazaar.abuse.ch/export/... addresses (HTTP 410).
+pub const DEFAULT_HASH_URL: &str = "https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv";
+const OLD_HASH_URL: &str = "https://bazaar.abuse.ch/export/txt/sha256/recent/";
 
 pub fn data_dir() -> PathBuf {
     let d = dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Vigil");
@@ -44,10 +46,14 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Self {
-        fs::read_to_string(dir.join("settings.json"))
+        let mut s: Settings = fs::read_to_string(dir.join("settings.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if s.hash_url.trim() == OLD_HASH_URL {
+            s.hash_url = default_url();
+        }
+        s
     }
 
     pub fn save(&self, dir: &Path) {
@@ -82,13 +88,28 @@ pub fn save_history(dir: &Path, h: &[HistoryEntry]) {
     }
 }
 
-/// Pull every valid SHA-256 (first word of a line) out of some text.
+/// Pull every SHA-256 (a run of exactly 64 hex digits) out of some text.
+/// Works for one-hash-per-line lists and for CSV files with several hash columns
+/// (MD5, SHA-1 and SHA3 values have other lengths and are ignored).
 pub fn parse_hashes(text: &str) -> HashSet<String> {
-    text.lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .filter(|t| t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|t| t.to_ascii_lowercase())
-        .collect()
+    let mut out = HashSet::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut run = String::new();
+        for ch in line.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_hexdigit() {
+                run.push(ch);
+            } else {
+                if run.len() == 64 {
+                    out.insert(run.to_ascii_lowercase());
+                }
+                run.clear();
+            }
+        }
+    }
+    out
 }
 
 /// Merge new hashes into `hashes.txt`. Returns how many were new.
@@ -110,11 +131,11 @@ fn merge_hashes(dir: &Path, new: HashSet<String>) -> Result<usize, String> {
 pub fn download_hashes(url: &str, auth_key: &str, dir: &Path) -> Result<usize, String> {
     let key = auth_key.trim();
     let mut url = url.trim().to_string();
-    // abuse.ch accepts the key as an `Auth-Key` header and as an `auth-key` URL parameter
-    if !key.is_empty() && !url.to_ascii_lowercase().contains("auth-key=") {
-        url.push(if url.contains('?') { '&' } else { '?' });
-        url.push_str("auth-key=");
-        url.push_str(key);
+    if url.contains("{key}") {
+        if key.is_empty() {
+            return Err("Enter your abuse.ch Auth-Key first.".into());
+        }
+        url = url.replace("{key}", key);
     }
     let mut req = ureq::get(&url)
         .set("User-Agent", "vigil-antivirus/0.1")
@@ -122,11 +143,15 @@ pub fn download_hashes(url: &str, auth_key: &str, dir: &Path) -> Result<usize, S
     if !key.is_empty() {
         req = req.set("Auth-Key", key);
     }
+    // never put the URL (it may contain the key) into an error message
     let resp = req.call().map_err(|e| match e {
         ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
             "The server refused the request. Check your Auth-Key.".to_string()
         }
-        other => format!("Download failed: {other}"),
+        ureq::Error::Status(404, _) => "Address not found (404). Reset the URL to the default.".to_string(),
+        ureq::Error::Status(410, _) => "abuse.ch retired this address (410). Reset the URL to the default.".to_string(),
+        ureq::Error::Status(code, _) => format!("The server answered with status {code}."),
+        ureq::Error::Transport(t) => format!("Network error: {}", t.kind()),
     })?;
     let mut body = String::new();
     resp.into_reader()
@@ -148,9 +173,21 @@ mod tests {
     #[test]
     fn parses_only_valid_hashes() {
         let good = "a".repeat(64);
-        let text = format!("# comment\n{good} some note\nnot-a-hash\n{}\n", "G".repeat(64));
+        let text = format!("# comment {good}\n{good} some note\nnot-a-hash\n{}\n", "G".repeat(64));
         let set = parse_hashes(&text);
         assert_eq!(set.len(), 1);
         assert!(set.contains(&good));
+    }
+
+    #[test]
+    fn parses_csv_with_several_hash_columns() {
+        let sha256 = "0123456789abcdef".repeat(4);
+        let md5 = "b".repeat(32);
+        let sha1 = "c".repeat(40);
+        let sha3 = "d".repeat(96);
+        let text = format!("# header\n\"2026-12-12 10:00:00\",\"{sha256}\",\"{md5}\",\"{sha1}\",\"{sha3}\",\"exe\"\n");
+        let set = parse_hashes(&text);
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&sha256));
     }
 }
