@@ -83,15 +83,25 @@ struct App {
     update_msg: String,
     last_auto: Option<Instant>,
     notice: String,
+    toast: Option<Toast>,
+}
+
+/// A short message shown in the bottom-right corner for a few seconds.
+struct Toast {
+    text: String,
+    error: bool,
+    shown: Instant,
 }
 
 fn main() -> eframe::Result<()> {
-    let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 700.0])
-            .with_min_inner_size([780.0, 540.0]),
-        ..Default::default()
-    };
+    // window and taskbar icon (the .exe file icon itself is embedded by build.rs on Windows)
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1040.0, 700.0])
+        .with_min_inner_size([780.0, 540.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    let opts = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("Vigil Antivirus", opts, Box::new(|_cc| Ok(Box::new(App::new()))))
 }
 
@@ -245,6 +255,7 @@ impl App {
             update_msg: String::new(),
             last_auto: None,
             notice: String::new(),
+            toast: None,
         }
     }
 
@@ -328,6 +339,59 @@ impl App {
 
     fn reload_hashes(&mut self) {
         self.hashes = Arc::new(scanner::load_hashes(&self.data_dir));
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast { text: text.into(), error, shown: Instant::now() });
+    }
+
+    /// Ask for a hash file, add its valid SHA-256 hashes to `hashes.txt` and to the in-memory set right away.
+    fn import_hashes_dialog(&mut self) {
+        let Some(f) = rfd::FileDialog::new()
+            .add_filter("Hash lists", &["txt", "csv", "list", "sha256"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        match store::import_hash_file(&f, &self.data_dir, &self.hashes) {
+            Ok(out) => {
+                // update the active set immediately (copy-on-write: a running scan keeps its own snapshot)
+                Arc::make_mut(&mut self.hashes).extend(out.new_hashes.iter().cloned());
+                let msg = out.message();
+                self.update_msg = msg.clone();
+                self.show_toast(msg, false);
+            }
+            Err(e) => {
+                self.update_msg = e.clone();
+                self.show_toast(e, true);
+            }
+        }
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(t) = &self.toast else { return };
+        if t.shown.elapsed() > Duration::from_secs(7) {
+            self.toast = None;
+            return;
+        }
+        let (bg, fg) = if t.error { (p.bad_bg, p.bad_fg) } else { (p.ok_bg, p.ok_fg) };
+        let text = t.text.clone();
+        egui::Area::new(egui::Id::new("toast"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, fg))
+                    .rounding(10.0)
+                    .inner_margin(Margin::symmetric(16.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(RichText::new(text).color(fg).strong());
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn start_update(&mut self, auto: bool) {
@@ -822,15 +886,7 @@ impl App {
                     self.settings.save(&self.data_dir);
                 }
                 if ghost(ui, p, "Import hash file...").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Text", &["txt", "csv"]).pick_file() {
-                        match store::import_hash_file(&f, &self.data_dir) {
-                            Ok(n) => {
-                                self.reload_hashes();
-                                self.update_msg = format!("Imported. {n} new hashes added.");
-                            }
-                            Err(e) => self.update_msg = e,
-                        }
-                    }
+                    self.import_hashes_dialog();
                 }
                 if busy {
                     ui.spinner();
@@ -905,5 +961,6 @@ impl eframe::App for App {
                     });
                 }
             });
+        self.draw_toast(ctx, &p);
     }
 }

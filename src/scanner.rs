@@ -1,14 +1,15 @@
 //! The scan engine: collect files, hash them, compare with the known-bad list, apply simple heuristics.
 
 use eframe::egui;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
@@ -20,6 +21,12 @@ const DOC_EXTS: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "jpg", "jpeg", "png", "gif",
     "bmp", "mp3", "mp4", "avi", "mkv", "zip", "rar",
 ];
+/// Windows program files that get the packed/encrypted (high entropy) check.
+const PE_EXTS: &[&str] = &["exe", "dll", "sys", "scr", "ocx", "cpl", "drv"];
+/// Shannon entropy (bits per byte, 0..=8) above which a program looks packed, encrypted or obfuscated.
+pub const ENTROPY_THRESHOLD: f64 = 7.2;
+/// Tiny files cannot be judged by entropy.
+const MIN_ENTROPY_SIZE: u64 = 8 * 1024;
 /// Extensions that run code when opened.
 const RUNNABLE_EXTS: &[&str] = &["exe", "scr", "com", "bat", "cmd", "pif", "vbs", "jse", "js", "wsf", "lnk"];
 
@@ -96,8 +103,8 @@ fn add_hash_lines(set: &mut HashSet<String>, text: &str) {
 pub fn load_hashes(data_dir: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
     add_hash_lines(&mut set, include_str!("../data/known_bad.txt"));
-    if let Ok(s) = fs::read_to_string(data_dir.join("hashes.txt")) {
-        add_hash_lines(&mut set, &s);
+    if let Ok(bytes) = fs::read(data_dir.join("hashes.txt")) {
+        add_hash_lines(&mut set, &crate::store::decode_text(&bytes));
     }
     set
 }
@@ -106,24 +113,75 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Returns (sha256 hex, starts with "MZ").
-pub fn hash_reader<R: Read>(mut r: R) -> std::io::Result<(String, bool)> {
+/// What one pass over a file's bytes tells us.
+pub struct HashInfo {
+    pub digest: String,
+    /// Starts with "MZ".
+    pub is_mz: bool,
+    /// Valid "MZ" header whose e_lfanew points to a "PE\0\0" signature.
+    pub is_pe: bool,
+    /// Shannon entropy in bits per byte (0.0 when not requested).
+    pub entropy: f64,
+}
+
+/// Shannon entropy from a byte histogram: H = -sum(p * log2(p)), 0.0 (constant) to 8.0 (uniformly random).
+pub fn shannon_entropy(counts: &[u64; 256], total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let t = total as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / t;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+fn has_pe_signature(head: &[u8]) -> bool {
+    if head.len() < 0x40 || &head[..2] != b"MZ" {
+        return false;
+    }
+    let off = u32::from_le_bytes([head[0x3c], head[0x3d], head[0x3e], head[0x3f]]) as usize;
+    match off.checked_add(4) {
+        Some(end) if end <= head.len() => &head[off..end] == b"PE\0\0",
+        _ => false,
+    }
+}
+
+/// Hash a stream in one pass. With `want_entropy` it also builds a byte histogram for the entropy value.
+pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<HashInfo> {
+    const HEAD: usize = 4096;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut first = true;
-    let mut mz = false;
+    let mut head: Vec<u8> = Vec::with_capacity(HEAD);
+    let mut counts = [0u64; 256];
+    let mut total = 0u64;
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        if first {
-            mz = n >= 2 && &buf[..2] == b"MZ";
-            first = false;
+        if head.len() < HEAD {
+            let take = (HEAD - head.len()).min(n);
+            head.extend_from_slice(&buf[..take]);
         }
         hasher.update(&buf[..n]);
+        if want_entropy {
+            for &b in &buf[..n] {
+                counts[b as usize] += 1;
+            }
+            total += n as u64;
+        }
     }
-    Ok((hex(&hasher.finalize()), mz))
+    Ok(HashInfo {
+        digest: hex(&hasher.finalize()),
+        is_mz: head.len() >= 2 && &head[..2] == b"MZ",
+        is_pe: has_pe_signature(&head),
+        entropy: if want_entropy { shannon_entropy(&counts, total) } else { 0.0 },
+    })
 }
 
 /// Check one file. Returns a threat if something looks wrong.
@@ -150,7 +208,8 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>) -> Option<Threat> {
 
     if meta.len() <= HASH_SIZE_CAP {
         if let Ok(f) = File::open(path) {
-            if let Ok((digest, is_mz)) = hash_reader(f) {
+            let check_entropy = PE_EXTS.contains(&ext.as_str()) && meta.len() >= MIN_ENTROPY_SIZE;
+            if let Ok(HashInfo { digest, is_mz, is_pe, entropy }) = hash_reader(f, check_entropy) {
                 if hashes.contains(&digest) {
                     return Some(Threat {
                         path: path.to_path_buf(),
@@ -164,6 +223,14 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>) -> Option<Threat> {
                 // a program pretending to be a document or picture
                 if is_mz && DOC_EXTS.contains(&ext.as_str()) {
                     found = Some((Severity::Medium, format!("Program disguised as a .{ext} file")));
+                }
+                // packed / encrypted / obfuscated program: very uniform byte distribution
+                if check_entropy
+                    && is_pe
+                    && entropy > ENTROPY_THRESHOLD
+                    && found.as_ref().map_or(true, |(sev, _)| *sev < Severity::Medium)
+                {
+                    found = Some((Severity::Medium, format!("High Entropy / Packed (entropy {entropy:.2})")));
                 }
                 sha = Some(digest);
             }
@@ -233,7 +300,6 @@ pub fn spawn(
 ) {
     std::thread::spawn(move || {
         let started = Instant::now();
-        let mut paused = Duration::ZERO;
         let send = |m: Msg| {
             let _ = tx.send(m);
             ctx.request_repaint();
@@ -261,31 +327,67 @@ pub fn spawn(
         }
         send(Msg::Total(files.len() as u64));
 
-        // 2. check every file
-        let mut scanned = 0u64;
-        let mut last_sent = Instant::now();
-        for path in &files {
-            while ctl.pause.load(Relaxed) && !ctl.stop.load(Relaxed) {
-                let t = Instant::now();
-                std::thread::sleep(Duration::from_millis(100));
-                paused += t.elapsed();
-            }
-            if ctl.stop.load(Relaxed) {
-                break;
-            }
-            if let Some(t) = analyze(path, &hashes) {
-                send(Msg::Threat(t));
-            }
-            scanned += 1;
-            if scanned % 20 == 0 || last_sent.elapsed() > Duration::from_millis(100) {
-                send(Msg::Progress { current: path.display().to_string(), scanned });
-                last_sent = Instant::now();
-            }
+        // 2. check every file, in parallel on all cores
+        let scanned = AtomicU64::new(0);
+        let last_sent = Mutex::new(Instant::now());
+
+        // pause clock: counts the time spent paused so it can be left out of the elapsed time
+        let finished = Arc::new(AtomicBool::new(false));
+        let paused_ms = Arc::new(AtomicU64::new(0));
+        let clock = {
+            let (ctl, finished, paused_ms) = (ctl.clone(), finished.clone(), paused_ms.clone());
+            std::thread::spawn(move || {
+                let mut last = Instant::now();
+                while !finished.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(25));
+                    let dt = last.elapsed();
+                    last = Instant::now();
+                    if ctl.pause.load(Relaxed) && !ctl.stop.load(Relaxed) {
+                        paused_ms.fetch_add(dt.as_millis() as u64, Relaxed);
+                    }
+                }
+            })
+        };
+
+        let work = || {
+            files.par_iter().for_each_with(tx.clone(), |tx, path| {
+                while ctl.pause.load(Relaxed) && !ctl.stop.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if ctl.stop.load(Relaxed) {
+                    return;
+                }
+                if let Some(t) = analyze(path, &hashes) {
+                    let _ = tx.send(Msg::Threat(t));
+                    ctx.request_repaint();
+                }
+                let n = scanned.fetch_add(1, Relaxed) + 1;
+                if n % 50 == 0 {
+                    // only one worker reports at a time, and the count is read inside the lock so it never goes backwards
+                    if let Ok(mut last) = last_sent.try_lock() {
+                        if last.elapsed() > Duration::from_millis(100) {
+                            *last = Instant::now();
+                            let _ = tx.send(Msg::Progress { current: path.display().to_string(), scanned: scanned.load(Relaxed) });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+        };
+        // leave a little room for the UI: all cores, but at least 2 and at most 16 threads
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 16);
+        match rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("vigil-scan-{i}")).build() {
+            Ok(pool) => pool.install(work),
+            Err(_) => work(),
         }
+        finished.store(true, Relaxed);
+        let _ = clock.join();
+
+        let scanned = scanned.load(Relaxed);
         send(Msg::Done {
             scanned,
             stopped: ctl.stop.load(Relaxed),
-            secs: started.elapsed().saturating_sub(paused).as_secs(),
+            secs: started.elapsed().saturating_sub(Duration::from_millis(paused_ms.load(Relaxed))).as_secs(),
         });
     });
 }
@@ -306,7 +408,7 @@ mod tests {
 
     #[test]
     fn eicar_hash_is_in_builtin_list() {
-        let (digest, _) = hash_reader(EICAR).unwrap();
+        let digest = hash_reader(EICAR, false).unwrap().digest;
         let hashes = load_hashes(Path::new("/nonexistent"));
         assert!(hashes.contains(&digest));
     }
@@ -316,7 +418,7 @@ mod tests {
         let d = temp_dir("hash");
         let f = d.join("sample.bin");
         fs::write(&f, b"pretend this is malware").unwrap();
-        let (digest, _) = hash_reader(&b"pretend this is malware"[..]).unwrap();
+        let digest = hash_reader(&b"pretend this is malware"[..], false).unwrap().digest;
         let hashes: HashSet<String> = [digest].into_iter().collect();
         let t = analyze(&f, &hashes).expect("should be flagged");
         assert_eq!(t.severity, Severity::High);
@@ -352,6 +454,121 @@ mod tests {
         fs::write(&b, b"MZ\x90\x00 a normal program").unwrap();
         assert!(analyze(&a, &HashSet::new()).is_none());
         assert!(analyze(&b, &HashSet::new()).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Deterministic pseudo-random bytes (xorshift), i.e. data with an entropy close to 8.0.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x = 0x9E3779B97F4A7C15u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// A minimal "PE": MZ header, e_lfanew = 0x80, "PE\0\0" signature, then the given body.
+    fn fake_pe(body: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8; 0x80];
+        v[0] = b'M';
+        v[1] = b'Z';
+        v[0x3c] = 0x80;
+        v.extend_from_slice(b"PE\0\0");
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn entropy_of_known_inputs() {
+        let mut zeros = [0u64; 256];
+        zeros[0] = 1000;
+        assert_eq!(shannon_entropy(&zeros, 1000), 0.0);
+        let uniform = [10u64; 256];
+        assert!((shannon_entropy(&uniform, 2560) - 8.0).abs() < 1e-9);
+        let mut two = [0u64; 256];
+        two[1] = 50;
+        two[2] = 50;
+        assert!((shannon_entropy(&two, 100) - 1.0).abs() < 1e-9);
+        assert_eq!(shannon_entropy(&zeros, 0), 0.0);
+    }
+
+    #[test]
+    fn hash_reader_reports_pe_and_entropy() {
+        let data = fake_pe(&noise(32 * 1024));
+        let info = hash_reader(&data[..], true).unwrap();
+        assert!(info.is_mz && info.is_pe);
+        assert!(info.entropy > ENTROPY_THRESHOLD, "entropy was {}", info.entropy);
+        let plain = hash_reader(&b"MZ plain"[..], true).unwrap();
+        assert!(plain.is_mz && !plain.is_pe);
+        assert_eq!(hash_reader(&data[..], false).unwrap().entropy, 0.0);
+    }
+
+    #[test]
+    fn packed_exe_is_medium() {
+        let d = temp_dir("packed");
+        let f = d.join("packed.exe");
+        fs::write(&f, fake_pe(&noise(64 * 1024))).unwrap();
+        let t = analyze(&f, &HashSet::new()).expect("high entropy exe should be flagged");
+        assert_eq!(t.severity, Severity::Medium);
+        assert!(t.reason.starts_with("High Entropy / Packed"), "reason was {}", t.reason);
+        let dll = d.join("packed.dll");
+        fs::write(&dll, fake_pe(&noise(64 * 1024))).unwrap();
+        assert!(analyze(&dll, &HashSet::new()).is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn low_entropy_or_non_program_is_not_flagged_for_entropy() {
+        let d = temp_dir("entropy_ok");
+        // normal program: structured, repetitive data
+        let calm = d.join("calm.exe");
+        let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 32) as u8).collect();
+        fs::write(&calm, fake_pe(&body)).unwrap();
+        assert!(analyze(&calm, &HashSet::new()).is_none());
+        // random data that is not a program (zip/archive/media look like this)
+        let blob = d.join("archive.bin");
+        fs::write(&blob, noise(64 * 1024)).unwrap();
+        assert!(analyze(&blob, &HashSet::new()).is_none());
+        // random data with an .exe name but no MZ/PE header
+        let fake = d.join("noise.exe");
+        fs::write(&fake, noise(64 * 1024)).unwrap();
+        assert!(analyze(&fake, &HashSet::new()).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parallel_scan_finds_every_threat() {
+        use std::sync::mpsc::channel;
+        let d = temp_dir("par");
+        let mut hashes = HashSet::new();
+        for i in 0..200 {
+            let body = format!("file number {i}");
+            fs::write(d.join(format!("f{i}.dat")), &body).unwrap();
+            if i % 20 == 0 {
+                hashes.insert(hash_reader(body.as_bytes(), false).unwrap().digest);
+            }
+        }
+        let (tx, rx) = channel();
+        let ctl = Arc::new(Ctl { pause: Default::default(), stop: Default::default() });
+        spawn(ScanKind::Custom(d.clone()), Arc::new(hashes), ctl, tx, egui::Context::default(), d.join("q"));
+        let mut threats = 0;
+        let mut scanned = 0;
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(30)) {
+            match m {
+                Msg::Threat(_) => threats += 1,
+                Msg::Done { scanned: n, stopped, .. } => {
+                    assert!(!stopped);
+                    scanned = n;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(scanned, 200);
+        assert_eq!(threats, 10);
         let _ = fs::remove_dir_all(&d);
     }
 }
