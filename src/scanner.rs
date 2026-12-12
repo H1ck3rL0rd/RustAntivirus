@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
+use crate::yara::{YaraEngine, YARA_SIZE_CAP};
+
 /// Files bigger than this are not hashed (keeps scans fast).
 const HASH_SIZE_CAP: u64 = 256 * 1024 * 1024;
 
@@ -185,7 +187,7 @@ pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<Has
 }
 
 /// Check one file. Returns a threat if something looks wrong.
-pub fn analyze(path: &Path, hashes: &HashSet<String>) -> Option<Threat> {
+pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Option<Threat> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
@@ -234,6 +236,20 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>) -> Option<Threat> {
                 }
                 sha = Some(digest);
             }
+        }
+    }
+
+    // layer 3: YARA rules (a match is always High and wins over the heuristics)
+    if !yara.is_empty() && meta.len() <= YARA_SIZE_CAP {
+        if let Some(names) = yara.scan_file(path) {
+            return Some(Threat {
+                path: path.to_path_buf(),
+                severity: Severity::High,
+                reason: format!("YARA: {}", names.join(", ")),
+                sha256: sha,
+                state: ThreatState::Open,
+                error: None,
+            });
         }
     }
 
@@ -293,6 +309,7 @@ fn skip_dir(p: &Path, quarantine_dir: &Path) -> bool {
 pub fn spawn(
     kind: ScanKind,
     hashes: Arc<HashSet<String>>,
+    yara: Arc<YaraEngine>,
     ctl: Arc<Ctl>,
     tx: Sender<Msg>,
     ctx: egui::Context,
@@ -357,7 +374,7 @@ pub fn spawn(
                 if ctl.stop.load(Relaxed) {
                     return;
                 }
-                if let Some(t) = analyze(path, &hashes) {
+                if let Some(t) = analyze(path, &hashes, &yara) {
                     let _ = tx.send(Msg::Threat(t));
                     ctx.request_repaint();
                 }
@@ -420,7 +437,7 @@ mod tests {
         fs::write(&f, b"pretend this is malware").unwrap();
         let digest = hash_reader(&b"pretend this is malware"[..], false).unwrap().digest;
         let hashes: HashSet<String> = [digest].into_iter().collect();
-        let t = analyze(&f, &hashes).expect("should be flagged");
+        let t = analyze(&f, &hashes, &YaraEngine::empty()).expect("should be flagged");
         assert_eq!(t.severity, Severity::High);
         let _ = fs::remove_dir_all(&d);
     }
@@ -430,7 +447,7 @@ mod tests {
         let d = temp_dir("mz");
         let f = d.join("holiday.pdf");
         fs::write(&f, b"MZ\x90\x00 fake header").unwrap();
-        let t = analyze(&f, &HashSet::new()).expect("should be flagged");
+        let t = analyze(&f, &HashSet::new(), &YaraEngine::empty()).expect("should be flagged");
         assert_eq!(t.severity, Severity::Medium);
         let _ = fs::remove_dir_all(&d);
     }
@@ -440,7 +457,7 @@ mod tests {
         let d = temp_dir("dbl");
         let f = d.join("invoice.pdf.exe");
         fs::write(&f, b"just text").unwrap();
-        let t = analyze(&f, &HashSet::new()).expect("should be flagged");
+        let t = analyze(&f, &HashSet::new(), &YaraEngine::empty()).expect("should be flagged");
         assert_eq!(t.severity, Severity::Low);
         let _ = fs::remove_dir_all(&d);
     }
@@ -452,8 +469,8 @@ mod tests {
         let b = d.join("setup.exe");
         fs::write(&a, b"hello").unwrap();
         fs::write(&b, b"MZ\x90\x00 a normal program").unwrap();
-        assert!(analyze(&a, &HashSet::new()).is_none());
-        assert!(analyze(&b, &HashSet::new()).is_none());
+        assert!(analyze(&a, &HashSet::new(), &YaraEngine::empty()).is_none());
+        assert!(analyze(&b, &HashSet::new(), &YaraEngine::empty()).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -511,12 +528,12 @@ mod tests {
         let d = temp_dir("packed");
         let f = d.join("packed.exe");
         fs::write(&f, fake_pe(&noise(64 * 1024))).unwrap();
-        let t = analyze(&f, &HashSet::new()).expect("high entropy exe should be flagged");
+        let t = analyze(&f, &HashSet::new(), &YaraEngine::empty()).expect("high entropy exe should be flagged");
         assert_eq!(t.severity, Severity::Medium);
         assert!(t.reason.starts_with("High Entropy / Packed"), "reason was {}", t.reason);
         let dll = d.join("packed.dll");
         fs::write(&dll, fake_pe(&noise(64 * 1024))).unwrap();
-        assert!(analyze(&dll, &HashSet::new()).is_some());
+        assert!(analyze(&dll, &HashSet::new(), &YaraEngine::empty()).is_some());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -527,15 +544,15 @@ mod tests {
         let calm = d.join("calm.exe");
         let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 32) as u8).collect();
         fs::write(&calm, fake_pe(&body)).unwrap();
-        assert!(analyze(&calm, &HashSet::new()).is_none());
+        assert!(analyze(&calm, &HashSet::new(), &YaraEngine::empty()).is_none());
         // random data that is not a program (zip/archive/media look like this)
         let blob = d.join("archive.bin");
         fs::write(&blob, noise(64 * 1024)).unwrap();
-        assert!(analyze(&blob, &HashSet::new()).is_none());
+        assert!(analyze(&blob, &HashSet::new(), &YaraEngine::empty()).is_none());
         // random data with an .exe name but no MZ/PE header
         let fake = d.join("noise.exe");
         fs::write(&fake, noise(64 * 1024)).unwrap();
-        assert!(analyze(&fake, &HashSet::new()).is_none());
+        assert!(analyze(&fake, &HashSet::new(), &YaraEngine::empty()).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -553,7 +570,7 @@ mod tests {
         }
         let (tx, rx) = channel();
         let ctl = Arc::new(Ctl { pause: Default::default(), stop: Default::default() });
-        spawn(ScanKind::Custom(d.clone()), Arc::new(hashes), ctl, tx, egui::Context::default(), d.join("q"));
+        spawn(ScanKind::Custom(d.clone()), Arc::new(hashes), Arc::new(YaraEngine::empty()), ctl, tx, egui::Context::default(), d.join("q"));
         let mut threats = 0;
         let mut scanned = 0;
         while let Ok(m) = rx.recv_timeout(Duration::from_secs(30)) {
@@ -569,6 +586,24 @@ mod tests {
         }
         assert_eq!(scanned, 200);
         assert_eq!(threats, 10);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn yara_match_is_high_and_named() {
+        let d = temp_dir("yara");
+        let rules = d.join("rules");
+        fs::create_dir_all(&rules).unwrap();
+        fs::write(rules.join("t.yar"), r#"rule Evil_Family_X { strings: $a = "EVIL-MARKER-123" condition: $a }"#).unwrap();
+        let engine = YaraEngine::load(&[rules]);
+        let bad = d.join("sample.dat");
+        fs::write(&bad, b"header EVIL-MARKER-123 trailer").unwrap();
+        let ok = d.join("fine.dat");
+        fs::write(&ok, b"harmless").unwrap();
+        let t = analyze(&bad, &HashSet::new(), &engine).expect("YARA should flag it");
+        assert_eq!(t.severity, Severity::High);
+        assert_eq!(t.reason, "YARA: Evil_Family_X");
+        assert!(analyze(&ok, &HashSet::new(), &engine).is_none());
         let _ = fs::remove_dir_all(&d);
     }
 }

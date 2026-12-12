@@ -20,6 +20,8 @@ Get the installer or the portable zip from the
   - *High*: the file's SHA-256 is on the known-malware hash list.
   - *Medium*: a program disguised as a document or picture (for example an `.exe` renamed to `holiday.pdf`).
   - *Low*: double extensions such as `invoice.pdf.exe`.
+  - *High*: a YARA rule from the `rules/` folder matches (reported as `YARA: <rule name>`).
+  - *Medium*: a program (.exe/.dll/...) with very high entropy, typical for packed or encrypted malware.
 - **Quarantine**: flagged files are moved to a private folder, can be restored or deleted.
 - **Updates**: download hash lists (one SHA-256 per line) from a URL, or import a text file.
   The default URL is the abuse.ch MalwareBazaar "recent" export (`mb-api.abuse.ch/v2/...`, CSV). It needs a free Auth-Key from abuse.ch:
