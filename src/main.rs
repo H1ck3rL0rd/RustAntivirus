@@ -81,6 +81,7 @@ struct App {
     history: Vec<HistoryEntry>,
     update_rx: Option<Receiver<Result<usize, String>>>,
     update_msg: String,
+    last_auto: Option<Instant>,
     notice: String,
 }
 
@@ -242,6 +243,7 @@ impl App {
             history,
             update_rx: None,
             update_msg: String::new(),
+            last_auto: None,
             notice: String::new(),
         }
     }
@@ -328,6 +330,36 @@ impl App {
         self.hashes = Arc::new(scanner::load_hashes(&self.data_dir));
     }
 
+    fn start_update(&mut self, auto: bool) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let url = self.settings.hash_url.clone();
+        let key = self.settings.auth_key.clone();
+        let dir = self.data_dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(store::download_hashes(&url, &key, &dir));
+        });
+        self.update_rx = Some(rx);
+        self.update_msg = if auto { "Auto-update running...".into() } else { "Downloading...".into() };
+    }
+
+    /// Download the list every few minutes while the app is open.
+    fn maybe_auto_update(&mut self) {
+        if !self.settings.auto_update || self.update_rx.is_some() {
+            return;
+        }
+        if self.settings.hash_url.contains("{key}") && self.settings.auth_key.trim().is_empty() {
+            return;
+        }
+        let every = Duration::from_secs(self.settings.auto_minutes.max(5) as u64 * 60);
+        if self.last_auto.map_or(true, |t| t.elapsed() >= every) {
+            self.last_auto = Some(Instant::now());
+            self.start_update(true);
+        }
+    }
+
     fn poll_update(&mut self) {
         let Some(rx) = &self.update_rx else { return };
         if let Ok(res) = rx.try_recv() {
@@ -337,7 +369,7 @@ impl App {
                     self.reload_hashes();
                     self.settings.last_update = store::now_string();
                     self.settings.save(&self.data_dir);
-                    self.update_msg = format!("Done. {n} new hashes added.");
+                    self.update_msg = format!("Updated {}: {n} new hashes added.", store::now_string());
                 }
                 Err(e) => self.update_msg = e,
             }
@@ -768,16 +800,22 @@ impl App {
                 self.settings.save(&self.data_dir);
             }
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, Button::new(RichText::new("Update from internet").color(p.on_accent).strong()).fill(p.accent).rounding(8.0).min_size(vec2(0.0, 36.0))).clicked() {
-                    let (tx, rx) = channel();
-                    let url = self.settings.hash_url.clone();
-                    let key = self.settings.auth_key.clone();
-                    let dir = self.data_dir.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(store::download_hashes(&url, &key, &dir));
+                if ui.checkbox(&mut self.settings.auto_update, "Update automatically while Vigil is open").changed() {
+                    self.settings.save(&self.data_dir);
+                }
+                egui::ComboBox::from_id_salt("auto_minutes")
+                    .selected_text(format!("every {} min", self.settings.auto_minutes))
+                    .show_ui(ui, |ui| {
+                        for m in [5u32, 15, 30, 60] {
+                            if ui.selectable_value(&mut self.settings.auto_minutes, m, format!("every {m} min")).changed() {
+                                self.settings.save(&self.data_dir);
+                            }
+                        }
                     });
-                    self.update_rx = Some(rx);
-                    self.update_msg = "Downloading...".into();
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, Button::new(RichText::new("Update from internet").color(p.on_accent).strong()).fill(p.accent).rounding(8.0).min_size(vec2(0.0, 36.0))).clicked() {
+                    self.start_update(false);
                 }
                 if ghost(ui, p, "Reset URL").clicked() {
                     self.settings.hash_url = store::DEFAULT_HASH_URL.to_string();
@@ -838,8 +876,11 @@ impl eframe::App for App {
         }
         self.poll_scan();
         self.poll_update();
+        self.maybe_auto_update();
         if self.scanning() || self.update_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.settings.auto_update {
+            ctx.request_repaint_after(Duration::from_secs(20));
         }
 
         let p = self.pal();

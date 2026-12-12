@@ -25,6 +25,7 @@ Get the installer or the portable zip from the
   The default URL is the abuse.ch MalwareBazaar "recent" export (`mb-api.abuse.ch/v2/...`, CSV). It needs a free Auth-Key from abuse.ch:
   create one at the abuse.ch Authentication Portal and paste it into the Updates tab.
   The key is saved only on your computer (never in this repository).
+  While Vigil is open it refreshes the list automatically every 5 minutes (changeable, off-switch in the Updates tab).
 - **History**: every scan is logged.
 - Pause, resume and stop a running scan.
 

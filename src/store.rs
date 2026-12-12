@@ -29,9 +29,23 @@ pub struct Settings {
     pub hash_url: String,
     #[serde(default)]
     pub last_update: String,
+    /// Download the hash list automatically while the app is open.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// Minutes between automatic updates (abuse.ch asks for at least 5).
+    #[serde(default = "default_minutes")]
+    pub auto_minutes: u32,
     /// abuse.ch Auth-Key. Stored only in the local settings file, never in the source code.
     #[serde(default)]
     pub auth_key: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_minutes() -> u32 {
+    5
 }
 
 fn default_url() -> String {
@@ -40,7 +54,7 @@ fn default_url() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, hash_url: default_url(), last_update: String::new(), auth_key: String::new() }
+        Self { dark: false, hash_url: default_url(), last_update: String::new(), auto_update: true, auto_minutes: 5, auth_key: String::new() }
     }
 }
 
