@@ -36,6 +36,7 @@ struct ScanState {
     ctl: Arc<Ctl>,
     rx: Receiver<Msg>,
     listing: u64,
+    streaming: bool,
     total: u64,
     scanned: u64,
     current: String,
@@ -292,6 +293,7 @@ impl App {
             ctl,
             rx,
             listing: 0,
+            streaming: false,
             total: 0,
             scanned: 0,
             current: String::new(),
@@ -313,6 +315,7 @@ impl App {
             while let Ok(m) = s.rx.try_recv() {
                 match m {
                     Msg::Listing(n) => s.listing = n,
+                    Msg::Streaming => s.streaming = true,
                     Msg::Total(n) => {
                         s.total = n;
                         s.listing = n;
@@ -705,10 +708,12 @@ impl App {
         });
 
         // progress
-        let counting = s.total == 0 && !s.finished;
+        let counting = s.total == 0 && !s.finished && !s.streaming;
         let frac = if s.total > 0 { s.scanned as f32 / s.total as f32 } else if s.finished { 1.0 } else { 0.0 };
         ui.horizontal(|ui| {
-            let text = if counting {
+            let text = if s.streaming && !s.finished && s.current.is_empty() {
+                "Scanning...".to_string()
+            } else if counting {
                 format!("Counting files... {}", s.listing)
             } else if s.finished {
                 "Finished".to_string()
@@ -721,7 +726,8 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5).color(p.muted)).truncate());
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0}%", frac * 100.0)).strong().color(p.accent));
+                let pct = if s.streaming && !s.finished { "...".to_string() } else { format!("{:.0}%", frac * 100.0) };
+                ui.label(RichText::new(pct).strong().color(p.accent));
             });
         });
         progress_bar(ui, p, frac);

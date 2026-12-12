@@ -94,6 +94,8 @@ pub enum Msg {
     Total(u64),
     Progress { current: String, scanned: u64 },
     Threat(Threat),
+    /// Full scans do not count first: files are checked while the disk is still being walked.
+    Streaming,
     Done { scanned: u64, stopped: bool, secs: u64, skipped: u64 },
 }
 
@@ -188,6 +190,18 @@ pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<Has
 
 /// Check one file. Returns a threat if something looks wrong.
 /// Files that could not be checked in the current scan (locked, no permission, or too large to hash).
+#[cfg(test)]
+static FORCE_STREAMING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn force_streaming() -> bool {
+    FORCE_STREAMING.load(Relaxed)
+}
+#[cfg(not(test))]
+fn force_streaming() -> bool {
+    false
+}
+
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn note_skipped() {
@@ -341,27 +355,32 @@ pub fn spawn(
             ctx.request_repaint();
         };
 
-        // 1. list files, so we can show a percentage
+        // 1. list files first so we can show a percentage (not for a full scan: it starts checking at once)
+        let streaming = matches!(kind, ScanKind::Full) || cfg!(test) && force_streaming();
         let mut files: Vec<PathBuf> = Vec::new();
-        'walk: for root in roots_for(&kind) {
-            let walker = WalkDir::new(&root)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| !skip_dir(e.path(), &quarantine_dir))
-                .filter_map(|e| e.ok());
-            for entry in walker {
-                if ctl.stop.load(Relaxed) {
-                    break 'walk;
-                }
-                if entry.file_type().is_file() {
-                    files.push(entry.into_path());
-                    if files.len() % 1000 == 0 {
-                        send(Msg::Listing(files.len() as u64));
+        if streaming {
+            send(Msg::Streaming);
+        } else {
+            'walk: for root in roots_for(&kind) {
+                let walker = WalkDir::new(&root)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|e| !skip_dir(e.path(), &quarantine_dir))
+                    .filter_map(|e| e.ok());
+                for entry in walker {
+                    if ctl.stop.load(Relaxed) {
+                        break 'walk;
+                    }
+                    if entry.file_type().is_file() {
+                        files.push(entry.into_path());
+                        if files.len() % 1000 == 0 {
+                            send(Msg::Listing(files.len() as u64));
+                        }
                     }
                 }
             }
+            send(Msg::Total(files.len() as u64));
         }
-        send(Msg::Total(files.len() as u64));
 
         // 2. check every file, in parallel on all cores
         SKIPPED.store(0, Relaxed);
@@ -386,30 +405,47 @@ pub fn spawn(
             })
         };
 
-        let work = || {
-            files.par_iter().for_each_with(tx.clone(), |tx, path| {
-                while ctl.pause.load(Relaxed) && !ctl.stop.load(Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if ctl.stop.load(Relaxed) {
-                    return;
-                }
-                if let Some(t) = analyze(path, &hashes, &yara) {
-                    let _ = tx.send(Msg::Threat(t));
-                    ctx.request_repaint();
-                }
-                let n = scanned.fetch_add(1, Relaxed) + 1;
-                if n % 50 == 0 {
-                    // only one worker reports at a time, and the count is read inside the lock so it never goes backwards
-                    if let Ok(mut last) = last_sent.try_lock() {
-                        if last.elapsed() > Duration::from_millis(100) {
-                            *last = Instant::now();
-                            let _ = tx.send(Msg::Progress { current: path.display().to_string(), scanned: scanned.load(Relaxed) });
-                            ctx.request_repaint();
-                        }
+        let check = |tx: &mut Sender<Msg>, path: &Path| {
+            while ctl.pause.load(Relaxed) && !ctl.stop.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if ctl.stop.load(Relaxed) {
+                return;
+            }
+            if let Some(t) = analyze(path, &hashes, &yara) {
+                let _ = tx.send(Msg::Threat(t));
+                ctx.request_repaint();
+            }
+            let n = scanned.fetch_add(1, Relaxed) + 1;
+            if n % 50 == 0 {
+                // only one worker reports at a time, and the count is read inside the lock so it never goes backwards
+                if let Ok(mut last) = last_sent.try_lock() {
+                    if last.elapsed() > Duration::from_millis(100) {
+                        *last = Instant::now();
+                        let _ = tx.send(Msg::Progress { current: path.display().to_string(), scanned: scanned.load(Relaxed) });
+                        ctx.request_repaint();
                     }
                 }
-            });
+            }
+        };
+        let work = || {
+            if streaming {
+                // walk the disk and hand files to the worker threads as they are found
+                let walkers = roots_for(&kind).into_iter().flat_map(|root| {
+                    WalkDir::new(root)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(|e| !skip_dir(e.path(), &quarantine_dir))
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.file_type().is_file())
+                });
+                walkers
+                    .take_while(|_| !ctl.stop.load(Relaxed))
+                    .par_bridge()
+                    .for_each_with(tx.clone(), |tx, e| check(tx, e.path()));
+            } else {
+                files.par_iter().for_each_with(tx.clone(), |tx, path| check(tx, path));
+            }
         };
         // leave a little room for the UI: all cores, but at least 2 and at most 16 threads
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 16);
@@ -605,6 +641,44 @@ mod tests {
                 _ => {}
             }
         }
+        assert_eq!(scanned, 200);
+        assert_eq!(threats, 10);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn streaming_scan_finds_every_threat() {
+        use std::sync::mpsc::channel;
+        let d = temp_dir("stream");
+        let mut hashes = HashSet::new();
+        for i in 0..200 {
+            let body = format!("file number {i}");
+            fs::write(d.join(format!("f{i}.dat")), &body).unwrap();
+            if i % 20 == 0 {
+                hashes.insert(hash_reader(body.as_bytes(), false).unwrap().digest);
+            }
+        }
+        FORCE_STREAMING.store(true, Relaxed);
+        let (tx, rx) = channel();
+        let ctl = Arc::new(Ctl { pause: Default::default(), stop: Default::default() });
+        spawn(ScanKind::Custom(d.clone()), Arc::new(hashes), Arc::new(YaraEngine::empty()), ctl, tx, egui::Context::default(), d.join("q"));
+        let mut saw_streaming = false;
+        let mut threats = 0;
+        let mut scanned = 0;
+        while let Ok(m) = rx.recv_timeout(Duration::from_secs(30)) {
+            match m {
+                Msg::Threat(_) => threats += 1,
+                Msg::Done { scanned: n, stopped, .. } => {
+                    assert!(!stopped);
+                    scanned = n;
+                    break;
+                }
+                Msg::Streaming => saw_streaming = true,
+                _ => {}
+            }
+        }
+        FORCE_STREAMING.store(false, Relaxed);
+        assert!(saw_streaming);
         assert_eq!(scanned, 200);
         assert_eq!(threats, 10);
         let _ = fs::remove_dir_all(&d);
