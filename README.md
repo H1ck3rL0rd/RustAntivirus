@@ -22,7 +22,9 @@ Get the installer or the portable zip from the
   - *Low*: double extensions such as `invoice.pdf.exe`.
 - **Quarantine**: flagged files are moved to a private folder, can be restored or deleted.
 - **Updates**: download hash lists (one SHA-256 per line) from a URL, or import a text file.
-  The default URL is the abuse.ch MalwareBazaar "recent" export; if it needs a key or changes, set any other URL in the Updates tab.
+  The default URL is the abuse.ch MalwareBazaar "recent" export. It needs a free Auth-Key from abuse.ch:
+  create one at the abuse.ch Authentication Portal and paste it into the Updates tab.
+  The key is saved only on your computer (never in this repository).
 - **History**: every scan is logged.
 - Pause, resume and stop a running scan.
 

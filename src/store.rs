@@ -27,6 +27,9 @@ pub struct Settings {
     pub hash_url: String,
     #[serde(default)]
     pub last_update: String,
+    /// abuse.ch Auth-Key. Stored only in the local settings file, never in the source code.
+    #[serde(default)]
+    pub auth_key: String,
 }
 
 fn default_url() -> String {
@@ -35,7 +38,7 @@ fn default_url() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, hash_url: default_url(), last_update: String::new() }
+        Self { dark: false, hash_url: default_url(), last_update: String::new(), auth_key: String::new() }
     }
 }
 
@@ -104,12 +107,27 @@ fn merge_hashes(dir: &Path, new: HashSet<String>) -> Result<usize, String> {
     Ok(added)
 }
 
-pub fn download_hashes(url: &str, dir: &Path) -> Result<usize, String> {
-    let resp = ureq::get(url)
+pub fn download_hashes(url: &str, auth_key: &str, dir: &Path) -> Result<usize, String> {
+    let key = auth_key.trim();
+    let mut url = url.trim().to_string();
+    // abuse.ch accepts the key as an `Auth-Key` header and as an `auth-key` URL parameter
+    if !key.is_empty() && !url.to_ascii_lowercase().contains("auth-key=") {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str("auth-key=");
+        url.push_str(key);
+    }
+    let mut req = ureq::get(&url)
         .set("User-Agent", "vigil-antivirus/0.1")
-        .timeout(Duration::from_secs(60))
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .timeout(Duration::from_secs(60));
+    if !key.is_empty() {
+        req = req.set("Auth-Key", key);
+    }
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
+            "The server refused the request. Check your Auth-Key.".to_string()
+        }
+        other => format!("Download failed: {other}"),
+    })?;
     let mut body = String::new();
     resp.into_reader()
         .take(64 * 1024 * 1024)

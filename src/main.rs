@@ -760,13 +760,21 @@ impl App {
             if changed {
                 self.settings.save(&self.data_dir);
             }
+            ui.label(RichText::new("abuse.ch Auth-Key (kept only on this computer)").size(12.0).color(p.muted));
+            let key_changed = ui
+                .add(egui::TextEdit::singleline(&mut self.settings.auth_key).password(true).desired_width(f32::INFINITY))
+                .changed();
+            if key_changed {
+                self.settings.save(&self.data_dir);
+            }
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, Button::new(RichText::new("Update from internet").color(p.on_accent).strong()).fill(p.accent).rounding(8.0).min_size(vec2(0.0, 36.0))).clicked() {
                     let (tx, rx) = channel();
                     let url = self.settings.hash_url.clone();
+                    let key = self.settings.auth_key.clone();
                     let dir = self.data_dir.clone();
                     std::thread::spawn(move || {
-                        let _ = tx.send(store::download_hashes(&url, &dir));
+                        let _ = tx.send(store::download_hashes(&url, &key, &dir));
                     });
                     self.update_rx = Some(rx);
                     self.update_msg = "Downloading...".into();
