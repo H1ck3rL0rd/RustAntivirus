@@ -102,30 +102,103 @@ pub fn save_history(dir: &Path, h: &[HistoryEntry]) {
     }
 }
 
-/// Pull the SHA-256 (the first run of exactly 64 hex digits) from every line of some text.
-/// Works for one-hash-per-line lists and for CSV files with several hash columns
-/// (MD5, SHA-1 and SHA3 values have other lengths and are ignored).
-pub fn parse_hashes(text: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with('#') {
-            continue;
+/// Decode a text file the way Windows tools may have written it:
+/// UTF-8 (with or without BOM), UTF-16 LE/BE (PowerShell's `>` redirect and Notepad's "Unicode" produce this),
+/// or anything else (decoded lossily, bad bytes become U+FFFD and never match a hash).
+pub fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    let utf16 = |rest: &[u8], le: bool| -> String {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, false);
+    }
+    // UTF-16 without a BOM: plain ASCII text has a zero byte in every second position
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        let sample = &bytes[..bytes.len().min(64)];
+        let odd_zero = sample.chunks_exact(2).filter(|c| c[1] == 0 && c[0] != 0).count();
+        let even_zero = sample.chunks_exact(2).filter(|c| c[0] == 0 && c[1] != 0).count();
+        let pairs = sample.len() / 2;
+        if odd_zero * 10 >= pairs * 8 {
+            return utf16(bytes, true);
         }
-        let mut run = String::new();
-        for ch in line.chars().chain(std::iter::once(' ')) {
-            if ch.is_ascii_hexdigit() {
-                run.push(ch);
-            } else {
-                if run.len() == 64 {
-                    // the SHA-256 column comes before any other 64-digit value (e.g. a file name)
-                    out.insert(run.to_ascii_lowercase());
-                    break;
-                }
-                run.clear();
-            }
+        if even_zero * 10 >= pairs * 8 {
+            return utf16(bytes, false);
         }
     }
-    out
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// What one line of a hash file turned out to be.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line {
+    /// Empty line or `#` comment: not counted at all.
+    Ignored,
+    /// A valid SHA-256, already lowercase.
+    Hash(String),
+    /// Something else (wrong length, not hexadecimal, ...).
+    Invalid,
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Classify one line. Removes BOM, spaces, tabs, quotes and `\r`, lowercases the hash.
+/// Accepts a bare hash, a hash followed by a note, a hash written with spaces between the bytes
+/// (old `certutil` output) and CSV rows with several hash columns (MD5, SHA-1 and SHA3 values have
+/// other lengths and are ignored).
+pub fn classify_line(line: &str) -> Line {
+    let clean = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0');
+    if clean.is_empty() || clean.starts_with('#') {
+        return Line::Ignored;
+    }
+    // 1. the whole line is a hash (optionally in quotes)
+    let bare = clean.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
+    if is_sha256(bare) {
+        return Line::Hash(bare.to_ascii_lowercase());
+    }
+    // 2. first run of exactly 64 hex digits (hash + note, CSV, `Get-FileHash` table, `sha256sum` output)
+    let mut run = String::new();
+    for ch in clean.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_hexdigit() {
+            run.push(ch);
+        } else {
+            if run.len() == 64 {
+                return Line::Hash(run.to_ascii_lowercase());
+            }
+            run.clear();
+        }
+    }
+    // 3. hash split by spaces / colons ("e3 b0 c4 ...")
+    let squeezed: String = clean.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
+    if is_sha256(&squeezed) {
+        return Line::Hash(squeezed.to_ascii_lowercase());
+    }
+    Line::Invalid
+}
+
+/// Pull the SHA-256 from every line of some text (comments and bad lines are skipped).
+pub fn parse_hashes(text: &str) -> HashSet<String> {
+    text.lines()
+        .filter_map(|l| match classify_line(l) {
+            Line::Hash(h) => Some(h),
+            _ => None,
+        })
+        .collect()
+}
+
+fn read_hash_file(path: &Path) -> Result<String, String> {
+    fs::read(path).map(|b| decode_text(&b)).map_err(|e| format!("Could not read file: {e}"))
 }
 
 /// Merge new hashes into `hashes.txt`. Returns how many were new.
@@ -134,7 +207,7 @@ fn merge_hashes(dir: &Path, new: HashSet<String>) -> Result<usize, String> {
         return Err("No SHA-256 hashes found in that data".into());
     }
     let path = dir.join("hashes.txt");
-    let mut all = fs::read_to_string(&path).map(|s| parse_hashes(&s)).unwrap_or_default();
+    let mut all = read_hash_file(&path).map(|s| parse_hashes(&s)).unwrap_or_default();
     let before = all.len();
     all.extend(new);
     let added = all.len() - before;
@@ -177,9 +250,74 @@ pub fn download_hashes(url: &str, auth_key: &str, dir: &Path) -> Result<usize, S
     merge_hashes(dir, parse_hashes(&body))
 }
 
-pub fn import_hash_file(file: &Path, dir: &Path) -> Result<usize, String> {
-    let text = fs::read_to_string(file).map_err(|e| format!("Could not read file: {e}"))?;
-    merge_hashes(dir, parse_hashes(&text))
+/// Result of importing a hash file.
+#[derive(Debug, Default)]
+pub struct ImportOutcome {
+    /// Hashes that were not in the active list yet (already appended to `hashes.txt`).
+    pub new_hashes: Vec<String>,
+    /// Lines that were duplicates (of the active list or of an earlier line) or not valid SHA-256 values.
+    pub skipped: usize,
+}
+
+impl ImportOutcome {
+    pub fn message(&self) -> String {
+        format!("{} adet yeni hash eklendi, {} adet mükerrer/geçersiz satır atlandı", self.new_hashes.len(), self.skipped)
+    }
+}
+
+/// Read a text/CSV file line by line, keep valid SHA-256 hashes that the active list does not have yet,
+/// and append them to `hashes.txt`. The caller adds `new_hashes` to its in-memory set.
+pub fn import_hash_file(file: &Path, dir: &Path, active: &HashSet<String>) -> Result<ImportOutcome, String> {
+    let text = read_hash_file(file)?;
+    let mut out = ImportOutcome::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut lines = 0usize;
+    let mut valid = 0usize;
+    for line in text.lines() {
+        match classify_line(line) {
+            Line::Ignored => {}
+            Line::Invalid => {
+                lines += 1;
+                out.skipped += 1;
+            }
+            Line::Hash(h) => {
+                lines += 1;
+                valid += 1;
+                if active.contains(&h) || !seen.insert(h.clone()) {
+                    out.skipped += 1;
+                } else {
+                    out.new_hashes.push(h);
+                }
+            }
+        }
+    }
+    if lines == 0 {
+        return Err("The file is empty (no hash lines found).".into());
+    }
+    if valid == 0 {
+        return Err(format!("No valid SHA-256 hashes found ({} line(s) skipped).", out.skipped));
+    }
+    if !out.new_hashes.is_empty() {
+        use std::io::Write;
+        let path = dir.join("hashes.txt");
+        // make sure the existing file ends with a newline before appending
+        let needs_nl = fs::read(&path).map(|b| !b.is_empty() && b.last() != Some(&b'\n')).unwrap_or(false);
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("Could not open hashes.txt: {e}"))?;
+        let mut buf = String::new();
+        if needs_nl {
+            buf.push('\n');
+        }
+        for h in &out.new_hashes {
+            buf.push_str(h);
+            buf.push('\n');
+        }
+        f.write_all(buf.as_bytes()).map_err(|e| format!("Could not save hash list: {e}"))?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -205,5 +343,69 @@ mod tests {
         let set = parse_hashes(&text);
         assert_eq!(set.len(), 1);
         assert!(set.contains(&sha256));
+    }
+
+    #[test]
+    fn decode_handles_bom_and_utf16() {
+        let h = "ab".repeat(32);
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(format!("{h}\r\n").as_bytes());
+        assert!(parse_hashes(&decode_text(&utf8)).contains(&h));
+
+        let mut le = vec![0xFF, 0xFE];
+        for u in format!("{}\r\n", h.to_uppercase()).encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(parse_hashes(&decode_text(&le)).contains(&h));
+
+        // UTF-16 LE without BOM
+        let mut nobom = Vec::new();
+        for u in format!("{h}\n").encode_utf16() {
+            nobom.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(parse_hashes(&decode_text(&nobom)).contains(&h));
+    }
+
+    #[test]
+    fn classify_cleans_whitespace_case_and_spaced_hashes() {
+        let h = "0123456789abcdef".repeat(4);
+        assert_eq!(classify_line(&format!("  \u{feff}{}\t\r", h.to_uppercase())), Line::Hash(h.clone()));
+        assert_eq!(classify_line(&format!("\"{h}\"")), Line::Hash(h.clone()));
+        let spaced: Vec<String> = h.as_bytes().chunks(2).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+        assert_eq!(classify_line(&spaced.join(" ")), Line::Hash(h.clone()));
+        assert_eq!(classify_line("# comment"), Line::Ignored);
+        assert_eq!(classify_line("   "), Line::Ignored);
+        assert_eq!(classify_line("not a hash"), Line::Invalid);
+        assert_eq!(classify_line(&"a".repeat(63)), Line::Invalid);
+    }
+
+    #[test]
+    fn import_adds_new_hashes_and_counts_skipped() {
+        let base = std::env::temp_dir().join(format!("vigil_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let file = base.join("in.txt");
+        fs::write(&file, format!("\u{feff}{a}\r\n{b}\r\n{a}\r\nxyz\r\n\r\n# note\r\n{c}")).unwrap();
+        let active: HashSet<String> = [c.clone()].into_iter().collect();
+
+        let out = import_hash_file(&file, &base, &active).unwrap();
+        assert_eq!(out.new_hashes.len(), 2); // a and b
+        assert_eq!(out.skipped, 3); // duplicate a, invalid xyz, c already active
+        let saved = parse_hashes(&fs::read_to_string(base.join("hashes.txt")).unwrap());
+        assert!(saved.contains(&a) && saved.contains(&b) && !saved.contains(&c));
+
+        // importing the same file again adds nothing but is not an error
+        let active2: HashSet<String> = [a.clone(), b.clone(), c.clone()].into_iter().collect();
+        let again = import_hash_file(&file, &base, &active2).unwrap();
+        assert_eq!(again.new_hashes.len(), 0);
+
+        // garbage only -> error
+        let junk = base.join("junk.txt");
+        fs::write(&junk, "hello\nworld\n").unwrap();
+        assert!(import_hash_file(&junk, &base, &active2).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }
