@@ -41,6 +41,12 @@ pub struct Settings {
     /// Live protection: scan new files in Downloads, Desktop and Startup while Vigil is open.
     #[serde(default = "default_true")]
     pub realtime: bool,
+    /// Learning mode: ask VirusTotal about suspicious files (only the hash is sent).
+    #[serde(default)]
+    pub learning: bool,
+    /// VirusTotal API key. Stored only in the local settings file.
+    #[serde(default)]
+    pub vt_key: String,
 }
 
 fn default_true() -> bool {
@@ -57,7 +63,7 @@ fn default_url() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, hash_url: default_url(), last_update: String::new(), auto_update: true, auto_minutes: 5, auth_key: String::new(), realtime: true }
+        Self { dark: false, hash_url: default_url(), last_update: String::new(), auto_update: true, auto_minutes: 5, auth_key: String::new(), realtime: true, learning: false, vt_key: String::new() }
     }
 }
 
@@ -410,5 +416,42 @@ mod tests {
         fs::write(&junk, "hello\nworld\n").unwrap();
         assert!(import_hash_file(&junk, &base, &active2).is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+/// Add a hash to `learned.txt` (the hashes Vigil learned from VirusTotal). Returns false if it was already there or the write failed.
+pub fn append_learned_hash(dir: &Path, sha256: &str) -> bool {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let path = dir.join("learned.txt");
+    let existing = fs::read(&path).map(|b| decode_text(&b)).unwrap_or_default();
+    if existing.lines().any(|l| l.trim().eq_ignore_ascii_case(sha256)) {
+        return false;
+    }
+    let _ = fs::create_dir_all(dir);
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&sha256.to_lowercase());
+    text.push('\n');
+    fs::write(path, text).is_ok()
+}
+
+#[cfg(test)]
+mod learned_tests {
+    use super::*;
+
+    #[test]
+    fn learned_hashes_are_saved_once_and_loaded() {
+        let d = std::env::temp_dir().join(format!("vigil_learned_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let h = "ab".repeat(32);
+        assert!(append_learned_hash(&d, &h));
+        assert!(!append_learned_hash(&d, &h.to_uppercase()));
+        assert!(!append_learned_hash(&d, "not a hash"));
+        assert!(crate::scanner::load_hashes(&d).contains(&h));
+        let _ = fs::remove_dir_all(&d);
     }
 }

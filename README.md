@@ -65,3 +65,7 @@ builds the Windows installer, the portable zip and the standalone exe, and attac
 - **Community YARA rules**: Updates tab, "Download community rules" fetches the YARA-Forge core package into `<data folder>\rules\community`. The rules belong to their authors and are not bundled. Matches from community rules are reported as Medium, your own rules as High.
 - **Fewer false alarms**: files made by Inno Setup, NSIS or WiX are not judged by entropy; a PE file that has a signature block (presence only, validity is NOT verified) is reported as Low instead of Medium.
 
+
+## New in 0.4.0: learning mode (VirusTotal)
+
+Updates tab, "Learning mode": paste a free VirusTotal API key and switch it on. For Medium / Low findings Vigil asks VirusTotal how many antivirus engines (Malwarebytes among them) flag the file. Only the SHA-256 hash is sent, never the file. If at least 3 engines flag it, the finding becomes High and the hash is kept in `learned.txt` in the Vigil data folder, so copies of the file are recognised later. The free key allows 4 requests per minute and 500 per day; Vigil asks one hash every 16 seconds. The key is stored only in your local settings file.

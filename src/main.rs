@@ -7,6 +7,7 @@ mod store;
 mod rules_update;
 mod startup;
 mod theme;
+mod virustotal;
 mod watcher;
 mod yara;
 
@@ -16,7 +17,7 @@ use eframe::egui::{
 };
 use quarantine::Quarantine;
 use scanner::{Ctl, Msg, ScanKind, Severity, Threat, ThreatState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver};
@@ -103,6 +104,17 @@ struct App {
     live_alerts: Vec<Threat>,
     rules_rx: Option<Receiver<Result<usize, String>>>,
     rules_msg: String,
+    vt: Option<virustotal::VtClient>,
+    vt_state: HashMap<String, VtState>,
+    /// Hashes learned from VirusTotal during this run (the file `learned.txt` holds all of them).
+    vt_learned: usize,
+    vt_msg: String,
+}
+
+enum VtState {
+    Pending,
+    Done(virustotal::Vt),
+    Failed(String, Instant),
 }
 
 /// A short message shown in the bottom-right corner for a few seconds.
@@ -287,6 +299,10 @@ impl App {
             live_alerts: Vec::new(),
             rules_rx: None,
             rules_msg: String::new(),
+            vt: None,
+            vt_state: HashMap::new(),
+            vt_learned: 0,
+            vt_msg: String::new(),
         }
     }
 
@@ -428,6 +444,88 @@ impl App {
                     t.error = Some(e);
                 }
             }
+        }
+    }
+
+    /// Learning mode: ask VirusTotal about suspicious files and learn from the answers.
+    fn vt_tick(&mut self, ctx: &egui::Context) {
+        let active = self.settings.learning && !self.settings.vt_key.trim().is_empty();
+        if !active {
+            self.vt = None;
+            return;
+        }
+        let key = self.settings.vt_key.trim().to_string();
+        if self.vt.as_ref().map_or(true, |c| c.key != key) {
+            self.vt = Some(virustotal::VtClient::spawn(virustotal::api_base(), key, virustotal::GAP, ctx.clone()));
+            self.vt_state.retain(|_, v| matches!(v, VtState::Done(_)));
+        }
+        // 1. answers
+        let mut answers = Vec::new();
+        if let Some(c) = &self.vt {
+            while let Ok(a) = c.rx.try_recv() {
+                answers.push(a);
+            }
+        }
+        let mut learned_any = false;
+        for (sha, res) in answers {
+            match res {
+                Ok(v) => {
+                    if v.is_malware() {
+                        for t in self.scan.iter_mut().flat_map(|s| s.threats.iter_mut()).chain(self.live_alerts.iter_mut()) {
+                            if t.sha256.as_deref() == Some(sha.as_str()) && t.severity < Severity::High {
+                                t.severity = Severity::High;
+                            }
+                        }
+                        if store::append_learned_hash(&self.data_dir, &sha) {
+                            self.vt_learned += 1;
+                            learned_any = true;
+                        }
+                    }
+                    self.vt_state.insert(sha, VtState::Done(v));
+                }
+                Err(e) => {
+                    if e.contains("API key") {
+                        self.vt_msg = e.clone();
+                        self.settings.learning = false;
+                        self.settings.save(&self.data_dir);
+                    }
+                    self.vt_state.insert(sha, VtState::Failed(e, Instant::now()));
+                }
+            }
+        }
+        if learned_any {
+            self.reload_hashes();
+            self.show_toast("Learned a new threat from VirusTotal", false);
+        }
+        // 2. new questions (only suspicious findings; known-bad hashes need no second opinion)
+        self.vt_state.retain(|_, v| !matches!(v, VtState::Failed(_, at) if at.elapsed() > Duration::from_secs(600)));
+        let mut wanted: Vec<String> = Vec::new();
+        for t in self.scan.iter().flat_map(|s| s.threats.iter()).chain(self.live_alerts.iter()) {
+            if t.severity < Severity::High && t.state == ThreatState::Open {
+                if let Some(sha) = &t.sha256 {
+                    if !self.vt_state.contains_key(sha) && !wanted.contains(sha) {
+                        wanted.push(sha.clone());
+                    }
+                }
+            }
+        }
+        if let Some(c) = &self.vt {
+            for sha in wanted {
+                c.ask(&sha);
+                self.vt_state.insert(sha, VtState::Pending);
+            }
+        }
+    }
+
+    /// Text shown under a finding when learning mode has something to say about it.
+    fn vt_label(&self, sha: &Option<String>) -> Option<String> {
+        if !self.settings.learning {
+            return None;
+        }
+        match self.vt_state.get(sha.as_ref()?)? {
+            VtState::Pending => Some("VirusTotal: checking...".to_string()),
+            VtState::Done(v) => Some(v.label()),
+            VtState::Failed(e, _) => Some(e.clone()),
         }
     }
 
@@ -674,6 +772,7 @@ impl App {
         let mut toggled = false;
         let mut quarantine: Option<usize> = None;
         let mut dismiss: Option<usize> = None;
+        let vt_labels: Vec<Option<String>> = self.live_alerts.iter().map(|t| self.vt_label(&t.sha256)).collect();
         card(ui, p, 14.0, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -690,6 +789,7 @@ impl App {
                 ui.label(RichText::new(status).size(12.0).color(p.muted));
             });
             for (i, t) in self.live_alerts.iter().enumerate().rev().take(5) {
+                ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     chip(ui, p, t.severity);
                     ui.label(RichText::new(tail(&t.path.display().to_string(), 46)).monospace().size(12.5));
@@ -713,6 +813,10 @@ impl App {
                             ui.label(RichText::new(t.error.clone().unwrap_or("Failed".into())).color(p.bad_fg));
                         }
                     });
+                });
+                if let Some(l) = vt_labels.get(i).and_then(|l| l.as_ref()) {
+                    ui.label(RichText::new(l).size(11.5).color(p.muted));
+                }
                 });
             }
         });
@@ -944,7 +1048,12 @@ impl App {
                             ui.set_width(290.0);
                             ui.label(RichText::new(tail(&t.path.display().to_string(), 38)).monospace().size(12.5));
                         });
-                        ui.label(RichText::new(&t.reason).size(13.0));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&t.reason).size(13.0));
+                            if let Some(l) = self.vt_label(&t.sha256) {
+                                ui.label(RichText::new(l).size(11.5).color(p.muted));
+                            }
+                        });
                         ui.horizontal(|ui| match t.state {
                             ThreatState::Open => {
                                 if primary(ui, p, "Quarantine").clicked() {
@@ -1110,6 +1219,32 @@ impl App {
         ui.add_space(12.0);
         card(ui, p, 20.0, |ui| {
             ui.set_width(ui.available_width());
+            ui.label(RichText::new("Learning mode (VirusTotal)").size(18.0).strong());
+            ui.label(
+                RichText::new("For suspicious (Medium / Low) findings Vigil asks VirusTotal how many antivirus engines, Malwarebytes among them, flag the file. Only the SHA-256 hash is sent, never the file. If at least 3 engines flag it, Vigil raises it to High and remembers the hash.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            if ui.checkbox(&mut self.settings.learning, "Learn from VirusTotal").changed() {
+                self.vt_msg.clear();
+                self.settings.save(&self.data_dir);
+            }
+            ui.label(RichText::new("VirusTotal API key (free account, kept only on this computer)").size(12.0).color(p.muted));
+            if ui.add(egui::TextEdit::singleline(&mut self.settings.vt_key).password(true).desired_width(f32::INFINITY)).changed() {
+                self.settings.save(&self.data_dir);
+            }
+            if self.settings.learning && self.settings.vt_key.trim().is_empty() {
+                ui.label(RichText::new("Paste your API key to start learning.").size(12.0).color(p.bad_fg));
+            }
+            let asked = self.vt_state.values().filter(|v| matches!(v, VtState::Done(_))).count();
+            ui.label(RichText::new(format!("{asked} file(s) checked this session, {} threat(s) learned.", self.vt_learned)).size(12.0).color(p.muted));
+            if !self.vt_msg.is_empty() {
+                ui.label(RichText::new(&self.vt_msg).size(12.0).color(p.bad_fg));
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, p, 20.0, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(RichText::new(format!("{} YARA rules loaded", self.yara.rule_count)).size(18.0).strong());
             ui.label(
                 RichText::new("Put .yar / .yara files in the \"rules\" folder next to Vigil (or in your Vigil data folder). A match is reported as High.")
@@ -1178,8 +1313,9 @@ impl eframe::App for App {
             self.sync_watcher(ctx);
         }
         self.poll_live(ctx);
+        self.vt_tick(ctx);
         self.maybe_auto_update();
-        if self.scanning() || self.update_rx.is_some() || self.rules_rx.is_some() {
+        if self.scanning() || self.update_rx.is_some() || self.rules_rx.is_some() || self.vt_state.values().any(|v| matches!(v, VtState::Pending)) {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.settings.auto_update || self.watcher.is_some() {
             ctx.request_repaint_after(Duration::from_secs(20));

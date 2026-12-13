@@ -110,6 +110,10 @@ pub fn load_hashes(data_dir: &Path) -> HashSet<String> {
     if let Ok(bytes) = fs::read(data_dir.join("hashes.txt")) {
         add_hash_lines(&mut set, &crate::store::decode_text(&bytes));
     }
+    // hashes Vigil learned from VirusTotal
+    if let Ok(bytes) = fs::read(data_dir.join("learned.txt")) {
+        add_hash_lines(&mut set, &crate::store::decode_text(&bytes));
+    }
     set
 }
 
