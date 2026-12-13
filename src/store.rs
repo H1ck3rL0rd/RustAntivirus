@@ -38,6 +38,9 @@ pub struct Settings {
     /// abuse.ch Auth-Key. Stored only in the local settings file, never in the source code.
     #[serde(default)]
     pub auth_key: String,
+    /// Live protection: scan new files in Downloads, Desktop and Startup while Vigil is open.
+    #[serde(default = "default_true")]
+    pub realtime: bool,
 }
 
 fn default_true() -> bool {
@@ -54,7 +57,7 @@ fn default_url() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, hash_url: default_url(), last_update: String::new(), auto_update: true, auto_minutes: 5, auth_key: String::new() }
+        Self { dark: false, hash_url: default_url(), last_update: String::new(), auto_update: true, auto_minutes: 5, auth_key: String::new(), realtime: true }
     }
 }
 

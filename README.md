@@ -56,3 +56,12 @@ On Linux you may need: `sudo apt install libxkbcommon-dev libwayland-dev libgtk-
 
 Create a release with a tag such as `v0.1.0` on GitHub. The workflow in `.github/workflows/release.yml`
 builds the Windows installer, the portable zip and the standalone exe, and attaches them to the release.
+
+## New in 0.3.0
+
+- **Live protection**: while Vigil is open it watches Downloads, Desktop and the Startup folder and scans new files once they stop growing. It does not run when Vigil is closed (there is no background service yet). Switch it off on the Home screen.
+- **ZIP scanning**: files inside .zip archives are hashed and checked (size and entry limits protect against zip bombs; password-protected entries cannot be read).
+- **Startup items** (Windows): programs in the Run / RunOnce registry keys and in scheduled tasks are part of the Quick scan.
+- **Community YARA rules**: Updates tab, "Download community rules" fetches the YARA-Forge core package into `<data folder>\rules\community`. The rules belong to their authors and are not bundled. Matches from community rules are reported as Medium, your own rules as High.
+- **Fewer false alarms**: files made by Inno Setup, NSIS or WiX are not judged by entropy; a PE file that has a signature block (presence only, validity is NOT verified) is reported as Low instead of Medium.
+

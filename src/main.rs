@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod quarantine;
 mod scanner;
 mod store;
+mod rules_update;
+mod startup;
 mod theme;
+mod watcher;
 mod yara;
 
 use eframe::egui::{
@@ -90,6 +94,15 @@ struct App {
     notice: String,
     confirm_delete: Option<String>,
     toast: Option<Toast>,
+    watcher: Option<watcher::Watcher>,
+    watcher_dirty: bool,
+    watcher_error: Option<String>,
+    live_tx: std::sync::mpsc::Sender<Threat>,
+    live_rx: Receiver<Threat>,
+    /// Threats found by live protection (newest last).
+    live_alerts: Vec<Threat>,
+    rules_rx: Option<Receiver<Result<usize, String>>>,
+    rules_msg: String,
 }
 
 /// A short message shown in the bottom-right corner for a few seconds.
@@ -249,6 +262,7 @@ impl App {
         let hashes = Arc::new(scanner::load_hashes(&data_dir));
         let yara = Arc::new(YaraEngine::load(&YaraEngine::default_dirs(&data_dir)));
         let quarantine = Quarantine::load(data_dir.join("quarantine"));
+        let (live_tx, live_rx) = channel();
         Self {
             data_dir,
             settings,
@@ -265,6 +279,14 @@ impl App {
             notice: String::new(),
             confirm_delete: None,
             toast: None,
+            watcher: None,
+            watcher_dirty: true,
+            watcher_error: None,
+            live_tx,
+            live_rx,
+            live_alerts: Vec::new(),
+            rules_rx: None,
+            rules_msg: String::new(),
         }
     }
 
@@ -352,10 +374,93 @@ impl App {
 
     fn reload_hashes(&mut self) {
         self.hashes = Arc::new(scanner::load_hashes(&self.data_dir));
+        self.watcher_dirty = true;
+    }
+
+    /// (Re)start live protection with the current hash list and rules.
+    fn sync_watcher(&mut self, ctx: &egui::Context) {
+        self.watcher_dirty = false;
+        self.watcher = None;
+        self.watcher_error = None;
+        if !self.settings.realtime {
+            return;
+        }
+        let home = dirs::home_dir();
+        let mut dirs_to_watch: Vec<(PathBuf, bool)> = Vec::new();
+        if let Some(d) = dirs::download_dir().or_else(|| home.as_ref().map(|h| h.join("Downloads"))) {
+            dirs_to_watch.push((d, true));
+        }
+        if let Some(d) = dirs::desktop_dir().or_else(|| home.as_ref().map(|h| h.join("Desktop"))) {
+            dirs_to_watch.push((d, true));
+        }
+        if cfg!(windows) {
+            if let Some(a) = dirs::data_dir() {
+                dirs_to_watch.push((a.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Startup"), false));
+            }
+        }
+        match watcher::start(dirs_to_watch, self.hashes.clone(), self.yara.clone(), self.quarantine.dir.clone(), self.live_tx.clone(), ctx.clone()) {
+            Ok(w) => self.watcher = Some(w),
+            Err(e) => self.watcher_error = Some(e),
+        }
+    }
+
+    fn poll_live(&mut self, ctx: &egui::Context) {
+        while let Ok(t) = self.live_rx.try_recv() {
+            if self.live_alerts.iter().any(|a| a.path == t.path && a.state == ThreatState::Open) {
+                continue;
+            }
+            let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            self.show_toast(format!("Live protection: {} found in {name}", t.severity.label()), true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            self.live_alerts.push(t);
+            if self.live_alerts.len() > 50 {
+                self.live_alerts.remove(0);
+            }
+        }
+    }
+
+    fn quarantine_live(&mut self, i: usize) {
+        if let Some(t) = self.live_alerts.get_mut(i) {
+            match self.quarantine.add(&t.path, &t.reason, t.sha256.as_deref()) {
+                Ok(()) => t.state = ThreatState::Quarantined,
+                Err(e) => {
+                    t.state = ThreatState::Failed;
+                    t.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn start_rules_download(&mut self) {
+        if self.rules_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let dir = self.data_dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(rules_update::download_rules(rules_update::DEFAULT_RULES_URL, &dir));
+        });
+        self.rules_rx = Some(rx);
+        self.rules_msg = "Downloading community rules...".to_string();
+    }
+
+    fn poll_rules(&mut self) {
+        let Some(rx) = &self.rules_rx else { return };
+        if let Ok(res) = rx.try_recv() {
+            self.rules_rx = None;
+            match res {
+                Ok(n) => {
+                    self.reload_yara();
+                    self.rules_msg = format!("Community rules installed ({n} file(s)). {} rules active.", self.yara.rule_count);
+                }
+                Err(e) => self.rules_msg = e,
+            }
+        }
     }
 
     fn reload_yara(&mut self) {
         self.yara = Arc::new(YaraEngine::load(&YaraEngine::default_dirs(&self.data_dir)));
+        self.watcher_dirty = true;
     }
 
     fn show_toast(&mut self, text: impl Into<String>, error: bool) {
@@ -565,8 +670,68 @@ impl App {
             });
     }
 
+    fn live_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut toggled = false;
+        let mut quarantine: Option<usize> = None;
+        let mut dismiss: Option<usize> = None;
+        card(ui, p, 14.0, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut self.settings.realtime, "Live protection").changed() {
+                    toggled = true;
+                }
+                let status = if let Some(w) = &self.watcher {
+                    format!("Watching {} folder(s) while Vigil is open.", w.dirs.len())
+                } else if let Some(e) = &self.watcher_error {
+                    format!("Not running: {e}")
+                } else {
+                    "Off".to_string()
+                };
+                ui.label(RichText::new(status).size(12.0).color(p.muted));
+            });
+            for (i, t) in self.live_alerts.iter().enumerate().rev().take(5) {
+                ui.horizontal(|ui| {
+                    chip(ui, p, t.severity);
+                    ui.label(RichText::new(tail(&t.path.display().to_string(), 46)).monospace().size(12.5));
+                    ui.label(RichText::new(&t.reason).size(12.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match t.state {
+                        ThreatState::Open => {
+                            if primary(ui, p, "Quarantine").clicked() {
+                                quarantine = Some(i);
+                            }
+                            if ghost(ui, p, "Dismiss").clicked() {
+                                dismiss = Some(i);
+                            }
+                        }
+                        ThreatState::Quarantined => {
+                            ui.label(RichText::new("Quarantined").color(p.ok_fg));
+                        }
+                        ThreatState::Ignored => {
+                            ui.label(RichText::new("Dismissed").color(p.muted));
+                        }
+                        ThreatState::Failed => {
+                            ui.label(RichText::new(t.error.clone().unwrap_or("Failed".into())).color(p.bad_fg));
+                        }
+                    });
+                });
+            }
+        });
+        if toggled {
+            self.settings.save(&self.data_dir);
+            self.watcher_dirty = true;
+        }
+        if let Some(i) = quarantine {
+            self.quarantine_live(i);
+        }
+        if let Some(i) = dismiss {
+            if let Some(t) = self.live_alerts.get_mut(i) {
+                t.state = ThreatState::Ignored;
+            }
+        }
+    }
+
     fn home(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Palette) {
-        let unresolved = self.scan.as_ref().map_or(0, |s| s.open_threats());
+        let unresolved = self.scan.as_ref().map_or(0, |s| s.open_threats()) + self.live_alerts.iter().filter(|t| t.state == ThreatState::Open).count();
         let scanning = self.scanning();
         let (bg, fg, icon, title) = if scanning {
             (p.warn_bg, p.warn_fg, "\u{1F50D}", "Scan in progress".to_string())
@@ -600,6 +765,8 @@ impl App {
             self.tab = Tab::Scan;
         }
 
+        ui.add_space(10.0);
+        self.live_card(ui, p);
         ui.add_space(6.0);
         let gap = 16.0;
         ui.spacing_mut().item_spacing = vec2(gap, gap);
@@ -952,6 +1119,18 @@ impl App {
             for e in self.yara.errors.iter().take(5) {
                 ui.label(RichText::new(e).size(12.0).color(p.bad_fg));
             }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.rules_rx.is_none(), Button::new(RichText::new("Download community rules (YARA-Forge)").color(p.on_accent).strong()).fill(p.accent).rounding(8.0).min_size(vec2(0.0, 32.0))).clicked() {
+                    self.start_rules_download();
+                }
+                if self.rules_rx.is_some() {
+                    ui.spinner();
+                }
+            });
+            if !self.rules_msg.is_empty() {
+                ui.label(RichText::new(&self.rules_msg).size(12.0).color(p.muted));
+            }
+            ui.label(RichText::new("Community rules are broad: a match is reported as Medium. Your own rules in the rules folder stay High.").size(12.0).color(p.muted));
             if ghost(ui, p, "Reload rules").clicked() {
                 self.reload_yara();
                 let msg = format!("{} YARA rules loaded from {} file(s)", self.yara.rule_count, self.yara.file_count);
@@ -994,10 +1173,15 @@ impl eframe::App for App {
         }
         self.poll_scan();
         self.poll_update();
+        self.poll_rules();
+        if self.watcher_dirty {
+            self.sync_watcher(ctx);
+        }
+        self.poll_live(ctx);
         self.maybe_auto_update();
-        if self.scanning() || self.update_rx.is_some() {
+        if self.scanning() || self.update_rx.is_some() || self.rules_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.settings.auto_update {
+        } else if self.settings.auto_update || self.watcher.is_some() {
             ctx.request_repaint_after(Duration::from_secs(20));
         }
 

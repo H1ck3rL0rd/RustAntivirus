@@ -19,7 +19,7 @@ use crate::yara::{YaraEngine, YARA_SIZE_CAP};
 const HASH_SIZE_CAP: u64 = 256 * 1024 * 1024;
 
 /// Extensions that normally hold documents or media.
-const DOC_EXTS: &[&str] = &[
+pub const DOC_EXTS: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "jpg", "jpeg", "png", "gif",
     "bmp", "mp3", "mp4", "avi", "mkv", "zip", "rar",
 ];
@@ -126,6 +126,46 @@ pub struct HashInfo {
     pub is_pe: bool,
     /// Shannon entropy in bits per byte (0.0 when not requested).
     pub entropy: f64,
+    /// The file carries an installer framework marker (Inno Setup, NSIS, WiX). Only looked for with `want_entropy`.
+    pub installer: bool,
+    /// The PE file has a digital-signature block. Only its presence is checked, not whether it is valid.
+    pub has_signature_block: bool,
+}
+
+/// Byte strings that installer frameworks leave in the first part of their .exe stub.
+const INSTALLER_MARKERS: &[&[u8]] = &[b"InnoSetupLdrWindow", b"Inno Setup Setup Data", b"Nullsoft Install System", b".wixburn", b"WixBundleManifest"];
+/// How much of the start of a file is searched for installer markers.
+const MARKER_WINDOW: usize = 1024 * 1024;
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn has_installer_marker(prefix: &[u8]) -> bool {
+    INSTALLER_MARKERS.iter().any(|m| contains_bytes(prefix, m))
+}
+
+/// True when the PE optional header lists a certificate table (data directory 4) with a non-zero size.
+fn has_signature_block(head: &[u8]) -> bool {
+    if !has_pe_signature(head) {
+        return false;
+    }
+    let off = u32::from_le_bytes([head[0x3c], head[0x3d], head[0x3e], head[0x3f]]) as usize;
+    let opt = off + 24;
+    if opt + 2 > head.len() {
+        return false;
+    }
+    let dirs = match u16::from_le_bytes([head[opt], head[opt + 1]]) {
+        0x10b => opt + 96,
+        0x20b => opt + 112,
+        _ => return false,
+    };
+    let entry = dirs + 4 * 8;
+    if entry + 8 > head.len() {
+        return false;
+    }
+    let size = u32::from_le_bytes([head[entry + 4], head[entry + 5], head[entry + 6], head[entry + 7]]);
+    size > 0
 }
 
 /// Shannon entropy from a byte histogram: H = -sum(p * log2(p)), 0.0 (constant) to 8.0 (uniformly random).
@@ -163,6 +203,7 @@ pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<Has
     let mut head: Vec<u8> = Vec::with_capacity(HEAD);
     let mut counts = [0u64; 256];
     let mut total = 0u64;
+    let mut prefix: Vec<u8> = Vec::new();
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
@@ -174,6 +215,10 @@ pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<Has
         }
         hasher.update(&buf[..n]);
         if want_entropy {
+            if prefix.len() < MARKER_WINDOW {
+                let take = (MARKER_WINDOW - prefix.len()).min(n);
+                prefix.extend_from_slice(&buf[..take]);
+            }
             for &b in &buf[..n] {
                 counts[b as usize] += 1;
             }
@@ -185,6 +230,8 @@ pub fn hash_reader<R: Read>(mut r: R, want_entropy: bool) -> std::io::Result<Has
         is_mz: head.len() >= 2 && &head[..2] == b"MZ",
         is_pe: has_pe_signature(&head),
         entropy: if want_entropy { shannon_entropy(&counts, total) } else { 0.0 },
+        installer: want_entropy && has_installer_marker(&prefix),
+        has_signature_block: want_entropy && has_signature_block(&head),
     })
 }
 
@@ -204,11 +251,23 @@ fn force_streaming() -> bool {
 
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-fn note_skipped() {
-    SKIPPED.fetch_add(1, Relaxed);
+fn note_skipped(count: bool) {
+    if count {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
 }
 
+/// Check one file during a scan (unreadable files are counted as skipped).
 pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Option<Threat> {
+    analyze_inner(path, hashes, yara, true)
+}
+
+/// Check one file for live protection (does not touch the scan's skipped counter).
+pub fn analyze_live(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Option<Threat> {
+    analyze_inner(path, hashes, yara, false)
+}
+
+fn analyze_inner(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine, count_skips: bool) -> Option<Threat> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
@@ -230,12 +289,12 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Opti
     }
 
     if meta.len() > HASH_SIZE_CAP {
-        note_skipped();
+        note_skipped(count_skips);
     } else {
         let mut readable = false;
         if let Ok(f) = File::open(path) {
             let check_entropy = PE_EXTS.contains(&ext.as_str()) && meta.len() >= MIN_ENTROPY_SIZE;
-            if let Ok(HashInfo { digest, is_mz, is_pe, entropy }) = hash_reader(f, check_entropy) {
+            if let Ok(HashInfo { digest, is_mz, is_pe, entropy, installer, has_signature_block }) = hash_reader(f, check_entropy) {
                 if hashes.contains(&digest) {
                     return Some(Threat {
                         path: path.to_path_buf(),
@@ -251,33 +310,61 @@ pub fn analyze(path: &Path, hashes: &HashSet<String>, yara: &YaraEngine) -> Opti
                     found = Some((Severity::Medium, format!("Program disguised as a .{ext} file")));
                 }
                 // packed / encrypted / obfuscated program: very uniform byte distribution
-                if check_entropy
-                    && is_pe
-                    && entropy > ENTROPY_THRESHOLD
-                    && found.as_ref().map_or(true, |(sev, _)| *sev < Severity::Medium)
-                {
-                    found = Some((Severity::Medium, format!("High Entropy / Packed (entropy {entropy:.2})")));
+                // (installers are compressed on purpose, so they are not judged by entropy;
+                // a signature block lowers the severity, but is not verified)
+                if check_entropy && is_pe && !installer && entropy > ENTROPY_THRESHOLD {
+                    let candidate = if has_signature_block {
+                        (Severity::Low, format!("High entropy; has a signature block that Vigil does not verify (entropy {entropy:.2})"))
+                    } else {
+                        (Severity::Medium, format!("High Entropy / Packed (entropy {entropy:.2})"))
+                    };
+                    if found.as_ref().map_or(true, |(sev, _)| *sev < candidate.0) {
+                        found = Some(candidate);
+                    }
                 }
                 sha = Some(digest);
                 readable = true;
             }
         }
         if !readable {
-            note_skipped();
+            note_skipped(count_skips);
+        }
+    }
+
+    // archives: look inside .zip files
+    if ext == "zip" && meta.len() <= crate::archive::MAX_ARCHIVE_BYTES {
+        if let Some(hit) = crate::archive::scan_zip(path, hashes) {
+            if hit.severity == Severity::High {
+                return Some(Threat {
+                    path: path.to_path_buf(),
+                    severity: Severity::High,
+                    reason: hit.reason,
+                    sha256: hit.sha256,
+                    state: ThreatState::Open,
+                    error: None,
+                });
+            }
+            if found.as_ref().map_or(true, |(sev, _)| *sev < hit.severity) {
+                found = Some((hit.severity, hit.reason));
+            }
         }
     }
 
     // layer 3: YARA rules (a match is always High and wins over the heuristics)
     if !yara.is_empty() && meta.len() <= YARA_SIZE_CAP {
-        if let Some(names) = yara.scan_file(path) {
-            return Some(Threat {
-                path: path.to_path_buf(),
-                severity: Severity::High,
-                reason: format!("YARA: {}", names.join(", ")),
-                sha256: sha,
-                state: ThreatState::Open,
-                error: None,
-            });
+        if let Some(hit) = yara.scan_file_hit(path) {
+            // community rules are broad and sometimes fire on legitimate tools: Medium; our own rules: High
+            let (severity, label) = if hit.community { (Severity::Medium, "YARA (community)") } else { (Severity::High, "YARA") };
+            if severity == Severity::High || found.as_ref().map_or(true, |(sev, _)| *sev < severity) {
+                return Some(Threat {
+                    path: path.to_path_buf(),
+                    severity,
+                    reason: format!("{label}: {}", hit.names.join(", ")),
+                    sha256: sha,
+                    state: ThreatState::Open,
+                    error: None,
+                });
+            }
         }
     }
 
@@ -301,6 +388,8 @@ pub fn roots_for(kind: &ScanKind) -> Vec<PathBuf> {
             v.extend(dirs::desktop_dir().or_else(|| home.as_ref().map(|h| h.join("Desktop"))));
             v.extend(dirs::document_dir().or_else(|| home.as_ref().map(|h| h.join("Documents"))));
             v.push(std::env::temp_dir());
+            // programs started automatically (Run keys, scheduled tasks)
+            v.extend(crate::startup::persistence_paths());
             if cfg!(windows) {
                 // programs that hide in AppData\Roaming and \Local\Programs
                 if let Some(l) = dirs::data_local_dir() {
@@ -591,6 +680,87 @@ mod tests {
         let dll = d.join("packed.dll");
         fs::write(&dll, fake_pe(&noise(64 * 1024))).unwrap();
         assert!(analyze(&dll, &HashSet::new(), &YaraEngine::empty()).is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Fake PE (like `fake_pe`) with a PE32+ optional header whose certificate table entry is set.
+    fn fake_signed_pe(body: &[u8]) -> Vec<u8> {
+        let mut v = fake_pe(&[]);
+        let off = u32::from_le_bytes([v[0x3c], v[0x3d], v[0x3e], v[0x3f]]) as usize;
+        let opt = off + 24;
+        let entry = opt + 112 + 4 * 8;
+        if v.len() < entry + 8 {
+            v.resize(entry + 8, 0);
+        }
+        v[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        v[entry + 4..entry + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn installer_with_high_entropy_is_not_flagged() {
+        let d = temp_dir("installer");
+        let mut data = fake_pe(b"junk InnoSetupLdrWindow more junk");
+        data.extend_from_slice(&noise(64 * 1024));
+        let f = d.join("MyApp_Setup.exe");
+        fs::write(&f, &data).unwrap();
+        assert!(hash_reader(&data[..], true).unwrap().installer);
+        assert!(analyze(&f, &HashSet::new(), &YaraEngine::empty()).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn signature_block_lowers_entropy_severity_to_low() {
+        let d = temp_dir("signed");
+        let data = fake_signed_pe(&noise(64 * 1024));
+        assert!(hash_reader(&data[..], true).unwrap().has_signature_block);
+        let f = d.join("signed.exe");
+        fs::write(&f, &data).unwrap();
+        let t = analyze(&f, &HashSet::new(), &YaraEngine::empty()).expect("still reported, but quietly");
+        assert_eq!(t.severity, Severity::Low);
+        assert!(!hash_reader(&fake_pe(&noise(1024))[..], true).unwrap().has_signature_block);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn zip_with_known_bad_file_is_flagged_by_analyze() {
+        use std::io::Write;
+        let d = temp_dir("zipscan");
+        let bad = b"known bad payload inside a zip";
+        let mut hs = HashSet::new();
+        hs.insert(hash_reader(&bad[..], false).unwrap().digest);
+        let z = d.join("download.zip");
+        let mut w = zip::ZipWriter::new(File::create(&z).unwrap());
+        w.start_file("invoice.exe", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(bad).unwrap();
+        w.finish().unwrap();
+        let t = analyze(&z, &hs, &YaraEngine::empty()).expect("zip must be flagged");
+        assert_eq!(t.severity, Severity::High);
+        assert!(t.reason.contains("inside archive"), "{}", t.reason);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn community_rule_is_medium_own_rule_is_high() {
+        let d = temp_dir("community");
+        let own = d.join("own");
+        let com = d.join("rules").join("community");
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(&com).unwrap();
+        fs::write(own.join("o.yar"), r#"rule Own_Rule { strings: $a = "OWN-MARKER-1" condition: $a }"#).unwrap();
+        fs::write(com.join("c.yar"), r#"rule Community_Rule { strings: $a = "COMMUNITY-MARKER-2" condition: $a }"#).unwrap();
+        let engine = YaraEngine::load(&[own, d.join("rules")]);
+        let a = d.join("a.dat");
+        fs::write(&a, b"xx OWN-MARKER-1 xx").unwrap();
+        let b = d.join("b.dat");
+        fs::write(&b, b"xx COMMUNITY-MARKER-2 xx").unwrap();
+        let ta = analyze(&a, &HashSet::new(), &engine).unwrap();
+        let tb = analyze(&b, &HashSet::new(), &engine).unwrap();
+        assert_eq!(ta.severity, Severity::High);
+        assert_eq!(ta.reason, "YARA: Own_Rule");
+        assert_eq!(tb.severity, Severity::Medium);
+        assert_eq!(tb.reason, "YARA (community): Community_Rule");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -16,8 +16,19 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 /// At most this many rule names are written into one threat reason.
 const MAX_NAMES: usize = 3;
 
+/// Rule files below a folder with this name are "community" rules (downloaded, not written by us).
+const COMMUNITY_DIR_NAME: &str = crate::rules_update::COMMUNITY_DIR;
+
+pub struct YaraHit {
+    pub names: Vec<String>,
+    /// At least one of the matching rules comes from a community rule package.
+    pub community: bool,
+}
+
 pub struct YaraEngine {
     rules: Option<Rules>,
+    /// Namespaces that hold community rules.
+    community_ns: std::collections::HashSet<String>,
     /// Number of compiled rules.
     pub rule_count: usize,
     /// Number of rule files that were read.
@@ -30,7 +41,7 @@ impl YaraEngine {
     /// An engine without rules (YARA layer switched off).
     #[allow(dead_code)]
     pub fn empty() -> Self {
-        Self { rules: None, rule_count: 0, file_count: 0, errors: Vec::new() }
+        Self { rules: None, community_ns: Default::default(), rule_count: 0, file_count: 0, errors: Vec::new() }
     }
 
     /// Folders that are searched for rule files: `<folder of the .exe>/rules`, `<data dir>/rules`
@@ -53,6 +64,7 @@ impl YaraEngine {
         let mut compiler = Compiler::new();
         let mut errors = Vec::new();
         let mut file_count = 0usize;
+        let mut community_ns = std::collections::HashSet::new();
 
         for dir in dirs {
             let mut files: Vec<PathBuf> = WalkDir::new(dir)
@@ -83,7 +95,11 @@ impl YaraEngine {
                 };
                 file_count += 1;
                 // one namespace per file, so the same rule name in two files does not clash
-                let ns = format!("f{file_count}");
+                let is_community = path.components().any(|c| c.as_os_str() == COMMUNITY_DIR_NAME);
+                let ns = format!("{}{file_count}", if is_community { "c" } else { "f" });
+                if is_community {
+                    community_ns.insert(ns.clone());
+                }
                 compiler.new_namespace(&ns);
                 if let Err(e) = compiler.add_source(SourceCode::from(text.as_str()).with_origin(&name)) {
                     // keep it short: first line of the report
@@ -95,7 +111,7 @@ impl YaraEngine {
 
         let rules = compiler.build();
         let rule_count = rules.iter().count();
-        Self { rules: if rule_count > 0 { Some(rules) } else { None }, rule_count, file_count, errors }
+        Self { rules: if rule_count > 0 { Some(rules) } else { None }, community_ns, rule_count, file_count, errors }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -103,16 +119,31 @@ impl YaraEngine {
     }
 
     /// Scan one file. Returns the names of the matching rules (at most a few), or `None` if nothing matched.
+    #[allow(dead_code)]
     pub fn scan_file(&self, path: &Path) -> Option<Vec<String>> {
+        self.scan_file_hit(path).map(|h| h.names)
+    }
+
+    /// Like `scan_file`, and also says whether a community rule matched.
+    pub fn scan_file_hit(&self, path: &Path) -> Option<YaraHit> {
         let rules = self.rules.as_ref()?;
         let mut scanner = Scanner::new(rules);
         scanner.set_timeout(SCAN_TIMEOUT);
         let results = scanner.scan_file(path).ok()?;
-        let names: Vec<String> = results.matching_rules().take(MAX_NAMES).map(|r| r.identifier().to_string()).collect();
+        let mut names = Vec::new();
+        let mut community = false;
+        for r in results.matching_rules() {
+            if self.community_ns.contains(r.namespace()) {
+                community = true;
+            }
+            if names.len() < MAX_NAMES {
+                names.push(r.identifier().to_string());
+            }
+        }
         if names.is_empty() {
             None
         } else {
-            Some(names)
+            Some(YaraHit { names, community })
         }
     }
 }
@@ -201,5 +232,34 @@ mod tests {
         fs::write(&normal, "Get-ChildItem | Sort-Object Length").unwrap();
         assert_eq!(engine.scan_file(&normal), None);
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod forge_probe {
+    use super::*;
+    // Manual probe, not part of the normal test run: VIGIL_FORGE_DIR=<dir with .yar> cargo test forge_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn forge_load_and_scan_speed() {
+        let dir = PathBuf::from(std::env::var("VIGIL_FORGE_DIR").unwrap());
+        let t = std::time::Instant::now();
+        let e = YaraEngine::load(&[dir]);
+        println!("load: {:?}, rules {}, files {}, errors {:?}", t.elapsed(), e.rule_count, e.file_count, e.errors.iter().take(5).collect::<Vec<_>>());
+        let sample = std::env::current_exe().unwrap();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..20 {
+            let _ = e.scan_file(&sample);
+            n += 1;
+        }
+        let md = std::fs::metadata(&sample).unwrap().len();
+        println!("scan {} x {} MB: {:?}", n, md / 1_000_000, t.elapsed());
+        let small = std::path::Path::new("Cargo.toml");
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            let _ = e.scan_file(small);
+        }
+        println!("200 small file scans: {:?}", t.elapsed());
     }
 }
